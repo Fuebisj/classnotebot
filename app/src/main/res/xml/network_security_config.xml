@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  CRITICAL FIX #2
+  Chrome trusts user-installed CA certificates. An app's WebView does NOT,
+  starting from Android 7 (API 24). Many Iranian .ac.ir sites are signed by a
+  local root CA that is installed as a *user* certificate inside BlueStacks.
+  That is the single most common reason a site opens in Chrome but shows
+  ERR_CERT_AUTHORITY_INVALID / blank page inside an app WebView.
+
+  Trusting "user" certs here removes that failure mode.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">cfu.ac.ir</domain>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>
