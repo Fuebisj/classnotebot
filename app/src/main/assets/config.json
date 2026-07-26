@@ -1,0 +1,85 @@
+{
+  "timezone": "Asia/Tehran",
+  "userAgent": "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+  "captureOwnUidOnly": false,
+  "urls": {
+    "sso": "https://sso.cfu.ac.ir/servicedesk",
+    "authHost": "auth.cfu.ac.ir",
+    "lms": "https://lms3.cfu.ac.ir/my/courses.php",
+    "adobeActivityContains": "/mod/adobeconnect/view.php",
+    "adobeHost": "vc3.cfu.ac.ir"
+  },
+  "selectors": {
+    "clickable": [
+      "a",
+      "button",
+      "input[type='button']",
+      "input[type='submit']",
+      "[role='button']"
+    ],
+    "virtualClassTexts": ["کلاس مجازی", "Adobe Connect", "ادوبی کانکت"],
+    "joinTexts": ["ورود به کلاس", "ورود به جلسه", "Join"],
+    "archiveTexts": [
+      "جلسات برگزار شده",
+      "جلسه برگزار شده",
+      "جلسات ضبط شده",
+      "Recording",
+      "Recordings"
+    ],
+    "playTexts": ["پخش", "مشاهده", "ورود", "Play", "View"],
+    "forbiddenTexts": ["حضور و غیاب", "حضوروغیاب", "Attendance"]
+  },
+  "recording": {
+    "mimeType": "audio/mp4a-latm",
+    "sampleRate": 48000,
+    "channels": 1,
+    "bitrate": 64000,
+    "outputFolder": "Music/ClassNoteBot",
+    "endToleranceMinutes": 20,
+    "silenceStopMinutes": 5,
+    "silenceDetectionStartAfterMinutes": 15,
+    "hardLimitMinutes": 200,
+    "silenceRmsThreshold": 90.0
+  },
+  "courses": [
+    {
+      "id": "history-culture",
+      "title": "تاریخ فرهنگ و تمدن اسلام و ایران",
+      "aliases": [
+        "تاریخ فرهنگ و تمدن اسلام و ایران",
+        "تاریخ فرهنگ و تمدن",
+        "فرهنگ و تمدن اسلام"
+      ],
+      "schedule": [
+        { "day": "MONDAY", "start": "14:00", "end": "16:00" },
+        { "day": "MONDAY", "start": "16:00", "end": "18:00" },
+        { "day": "MONDAY", "start": "18:00", "end": "20:00" }
+      ]
+    },
+    {
+      "id": "quran-tafsir",
+      "title": "تفسیر موضوعی قرآن",
+      "aliases": ["تفسیر موضوعی قرآن"],
+      "schedule": [
+        { "day": "SUNDAY", "start": "10:00", "end": "12:00" },
+        { "day": "SUNDAY", "start": "12:00", "end": "13:00" },
+        { "day": "THURSDAY", "start": "08:00", "end": "10:00" },
+        { "day": "THURSDAY", "start": "16:00", "end": "18:00" }
+      ]
+    },
+    {
+      "id": "education-sociology",
+      "title": "جامعه‌شناسی آموزش‌وپرورش",
+      "aliases": [
+        "جامعه‌شناسی آموزش‌وپرورش",
+        "جامعه شناسی آموزش و پرورش",
+        "جامعه‌شناسی آموزش و پرورش"
+      ],
+      "schedule": [
+        { "day": "SATURDAY", "start": "16:00", "end": "18:00" },
+        { "day": "SATURDAY", "start": "18:00", "end": "20:00" },
+        { "day": "THURSDAY", "start": "18:00", "end": "19:00" }
+      ]
+    }
+  ]
+}
