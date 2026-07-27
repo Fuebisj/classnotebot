@@ -11,7 +11,6 @@ import android.content.Intent;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.IBinder;
@@ -264,7 +263,7 @@ public class CaptureService extends Service {
 
                         if (firstLoudMs == 0) {
                             push(String.format(Locale.US,
-                                    "در انتطار استاد %02d:%02d | RMS %.0f | %d KB",
+                                    "در انتظار استاد %02d:%02d | RMS %.0f | %d KB",
                                     sec / 60, sec % 60, rms, bytes / 1024));
                         } else {
                             push(String.format(Locale.US,
@@ -325,8 +324,20 @@ public class CaptureService extends Service {
                                     : "هیچ صدایی شنیده نشد — فایل خالی نگه داشته نشد");
                         } else {
                             Uri published = publishToMusic(file);
-                            push("ذخیره شد: " + file.getName() + "  (" + kb + " KB)"
-                                    + (published != null ? "  → Music/ClassNoteBot" : ""));
+                            if (published != null) {
+                                // The shared copy is the one that matters, so the
+                                // private copy is removed instead of doubling the
+                                // disk use of every single class.
+                                boolean removed = file.delete();
+                                log.log("recorder", "published and removed local copy=" + removed);
+                                push("ذخیره شد: " + file.getName() + "  (" + kb + " KB)"
+                                        + "  → " + cfg.str("recording.outputFolder",
+                                        "Music/ClassNoteBot"));
+                            } else {
+                                log.log("recorder", "publish failed, keeping the local copy");
+                                push("ذخیره شد ولی فقط در پوشهٔ داخلی: "
+                                        + file.getName() + "  (" + kb + " KB)");
+                            }
                         }
 
                         if (restartAfterFinish) {
