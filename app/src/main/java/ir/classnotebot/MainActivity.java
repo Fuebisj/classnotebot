@@ -37,9 +37,11 @@ import java.io.File;
  * agent for the Adobe Connect host only, and keeps the mobile one everywhere
  * else because the LMS renders better that way.
  *
- * Automation can always be stopped by hand: توقف اجرای خودکار aborts the
- * navigation without touching a running recording, while توقف و ذخیره stops
- * both and saves the file.
+ * Recording always starts by itself, so the decision to keep it is made later:
+ *   توقف و ذخیره        stop and keep the file
+ *   توقف بدون ذخیره   stop and throw it away, I am attending myself
+ *   ضبط از این لحظه    drop what exists and record from now on
+ *   توقف اجرای خودکار  abort the navigation, leave the recording alone
  */
 public class MainActivity extends Activity implements AutoRunner.Callback {
 
@@ -286,7 +288,9 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         Button btnDiag = findViewById(R.id.btnDiag);
         Button btnGrant = findViewById(R.id.btnGrant);
         Button btnStart = findViewById(R.id.btnStart);
+        Button btnRestart = findViewById(R.id.btnRestart);
         Button btnStop = findViewById(R.id.btnStop);
+        Button btnStopDrop = findViewById(R.id.btnStopDrop);
         Button btnFiles = findViewById(R.id.btnFiles);
         Button btnLog = findViewById(R.id.btnLog);
 
@@ -331,11 +335,36 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
             startService(i);
         });
 
+        // I sat down late and only want the class from this minute onwards.
+        btnRestart.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("ضبط از این لحظه")
+                .setMessage("آنچه تا الآن ضبط شده حذف می‌شود و یک فایل تازه از همین لحظه شروع می‌شود.")
+                .setPositiveButton("انجام بده", (d, w) -> {
+                    web.evaluateJavascript(Automation.forcePlay(),
+                            r -> log.log("media", "forcePlay -> " + r));
+                    startService(new Intent(this, CaptureService.class)
+                            .setAction(CaptureService.ACTION_RESTART));
+                })
+                .setNegativeButton("بی‌خیال", null)
+                .show());
+
         btnStop.setOnClickListener(v -> {
             runner.cancel();
             startService(new Intent(this, CaptureService.class)
                     .setAction(CaptureService.ACTION_STOP));
         });
+
+        // I am attending this class myself, so the file is not wanted at all.
+        btnStopDrop.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("توقف بدون ذخیره")
+                .setMessage("ضبط جاری متوقف و فایل آن حذف می‌شود. این کار قابل بازگرداندن نیست.")
+                .setPositiveButton("حذف کن", (d, w) -> {
+                    runner.cancel();
+                    startService(new Intent(this, CaptureService.class)
+                            .setAction(CaptureService.ACTION_STOP_DISCARD));
+                })
+                .setNegativeButton("بی‌خیال", null)
+                .show());
 
         btnFiles.setOnClickListener(v -> showFiles());
 
