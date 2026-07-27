@@ -150,6 +150,12 @@ public class AutoRunner {
      * Stays in the room while it still shows the waiting screen. Recording only
      * starts once the class is really running, so a class that begins half an
      * hour late is still captured from its first minute.
+     *
+     * The Adobe Connect HTML client draws most of the room into a canvas, so a
+     * running class can legitimately contain almost no readable text. Treating
+     * "no text" as "still waiting" would therefore hang the whole run until the
+     * timeout and never record anything. A page is only considered blank when
+     * it has no text and no canvas and no media element either.
      */
     private void waitForHost() {
         final long maxWaitMs = cfg.integer("waitRoom.maxWaitMinutes", 45) * 60000L;
@@ -188,13 +194,18 @@ public class AutoRunner {
 
         web.evaluateJavascript(RoomWatch.probeRoom(cfg.array("waitRoom.texts")), raw -> {
             if (cancelled) return;
+            // evaluateJavascript may hand back escaped or plain JSON, so both
+            // spellings are checked for every flag.
             String r = raw == null ? "" : raw;
-            boolean waiting = r.contains("waiting\\\":true") || r.contains("\"waiting\":true");
-            boolean emptyPage = r.contains("\"len\":0") || r.contains("len\\\":0");
+            boolean waiting = has(r, "waiting", "true");
+            boolean noText = has(r, "len", "0");
+            boolean noCanvas = has(r, "canvas", "0");
+            boolean noMedia = has(r, "media", "0");
+            boolean blank = noText && noCanvas && noMedia;
 
             long mins = (System.currentTimeMillis() - waitStartedMs) / 60000L;
 
-            if (!waiting && !emptyPage) {
+            if (!waiting && !blank) {
                 log.log("auto/room", "class is live after " + mins + " min: " + r);
                 step = 6;
                 h.post(this::runStep);
@@ -202,7 +213,7 @@ public class AutoRunner {
             }
 
             cb.onStatus("در اتاق کلاس هستیم — استاد هنوز کلاس را شروع نکرده ("
-                    + mins + " دقیقه انتطار)");
+                    + mins + " دقیقه انتظار)");
 
             long since = System.currentTimeMillis() - lastReloadMs;
             if (since >= reloadMs) {
@@ -217,6 +228,12 @@ public class AutoRunner {
         });
     }
 
+    /** True when the JSON result contains key:value, escaped or not. */
+    private static boolean has(String json, String key, String value) {
+        return json.contains("\"" + key + "\":" + value)
+                || json.contains(key + "\\\":" + value);
+    }
+
     // ------------------------------------------------------------------
 
     /** Clicks the play icon of one archive row, chosen by position. */
@@ -228,7 +245,7 @@ public class AutoRunner {
         web.evaluateJavascript(ArchiveJs.clickArchiveRow(rowIndex), raw -> {
             if (cancelled) return;
             String r = raw == null ? "" : raw;
-            boolean ok = r.contains("ok\\\":true") || r.contains("\"ok\":true");
+            boolean ok = has(r, "ok", "true");
             log.log("auto/archive-row", (ok ? "clicked " : "failed ") + r);
 
             if (ok) {
@@ -258,7 +275,7 @@ public class AutoRunner {
         web.evaluateJavascript(js, raw -> {
             if (cancelled) return;
             String r = raw == null ? "" : raw;
-            boolean ok = r.contains("\\\"ok\\\":true") || r.contains("\"ok\":true");
+            boolean ok = has(r, "ok", "true");
             log.log("auto/" + what, ok ? "clicked" : "not found (try " + (tries + 1) + ")");
 
             if (ok) {
