@@ -30,9 +30,14 @@ import java.util.Locale;
  * Holds the MediaProjection session for the whole app lifetime and owns the
  * recorder.
  *
- * Phase 2 adds unattended stopping: a recording ends by itself when the class
- * end time passes, when the audio has been silent long enough, or when the hard
- * limit is hit. Nobody has to press anything.
+ * A recording ends by itself when the class end time passes, when the audio has
+ * been silent long enough, or when the hard limit is hit. Nobody has to press
+ * anything.
+ *
+ * A professor can be very late. Silence based stopping is therefore disabled
+ * until the first real sound is heard, so an empty waiting room never ends the
+ * recording early. If no sound ever arrives within waitForHostMinutes the
+ * recording stops and the useless file is deleted instead of being published.
  */
 public class CaptureService extends Service {
 
@@ -62,6 +67,7 @@ public class CaptureService extends Service {
     private volatile long lastLoudMs = 0;
     private volatile long startedAtMs = 0;
     private volatile long endAtMs = 0;
+    private volatile long firstLoudMs = 0;
     private volatile boolean autoStopping = false;
 
     public interface StatusListener {
@@ -174,10 +180,13 @@ public class CaptureService extends Service {
         final long silAfterMs =
                 cfg.integer("recording.silenceDetectionStartAfterMinutes", 15) * 60000L;
         final long hardMs = cfg.integer("recording.hardLimitMinutes", 200) * 60000L;
+        final long waitHostMs = cfg.integer("recording.waitForHostMinutes", 45) * 60000L;
+        final boolean discardIfNoAudio = cfg.bool("recording.discardIfNoAudio", true);
 
         startedAtMs = System.currentTimeMillis();
         lastLoudMs = startedAtMs;
         endAtMs = endMillis;
+        firstLoudMs = 0;
         autoStopping = false;
 
         recorder = new AacRecorder(projection, out, sampleRate, channels, bitrate, ownUid,
@@ -185,13 +194,27 @@ public class CaptureService extends Service {
                     @Override
                     public void onLevel(double rms, long elapsedMs, long bytes) {
                         long now = System.currentTimeMillis();
-                        if (rms > silenceThreshold) lastLoudMs = now;
+                        if (rms > silenceThreshold) {
+                            if (firstLoudMs == 0) {
+                                firstLoudMs = now;
+                                log.log("autostop", "first real audio after "
+                                        + (elapsedMs / 1000) + "s");
+                            }
+                            lastLoudMs = now;
+                        }
 
                         long sec = elapsedMs / 1000;
                         long silentMs = now - lastLoudMs;
-                        push(String.format(Locale.US,
-                                "ضبط %02d:%02d | RMS %.0f | سکوت %ds | %d KB",
-                                sec / 60, sec % 60, rms, silentMs / 1000, bytes / 1024));
+
+                        if (firstLoudMs == 0) {
+                            push(String.format(Locale.US,
+                                    "در انتظار استاد %02d:%02d | RMS %.0f | %d KB",
+                                    sec / 60, sec % 60, rms, bytes / 1024));
+                        } else {
+                            push(String.format(Locale.US,
+                                    "ضبط %02d:%02d | RMS %.0f | سکوت %ds | %d KB",
+                                    sec / 60, sec % 60, rms, silentMs / 1000, bytes / 1024));
+                        }
 
                         if (autoStopping) return;
 
@@ -200,7 +223,11 @@ public class CaptureService extends Service {
                             why = "پایان زمان کلاس";
                         } else if (elapsedMs >= hardMs) {
                             why = "سقف مدت ضبط";
-                        } else if (elapsedMs >= silAfterMs && silentMs >= silStopMs) {
+                        } else if (firstLoudMs == 0 && elapsedMs >= waitHostMs) {
+                            // Waited the whole grace window and the room stayed empty.
+                            why = "استاد در کلاس حاضر نشد";
+                        } else if (firstLoudMs > 0
+                                && elapsedMs >= silAfterMs && silentMs >= silStopMs) {
                             why = "سکوت طولانی";
                         }
 
@@ -226,7 +253,16 @@ public class CaptureService extends Service {
                         releaseWakeLock();
                         long kb = file.exists() ? file.length() / 1024 : 0;
                         log.log("recorder", "finished " + file.getName()
-                                + " duration=" + durationMs + "ms size=" + kb + "KB");
+                                + " duration=" + durationMs + "ms size=" + kb + "KB"
+                                + " hadAudio=" + (firstLoudMs != 0));
+
+                        if (firstLoudMs == 0 && discardIfNoAudio) {
+                            boolean deleted = file.delete();
+                            log.log("recorder", "no audio at all; deleted=" + deleted);
+                            push("هیچ صدایی شنیده نشد — فایل خالی نگه داشته نشد");
+                            return;
+                        }
+
                         Uri published = publishToMusic(file);
                         push("ذخیره شد: " + file.getName() + "  (" + kb + " KB)"
                                 + (published != null ? "  → Music/ClassNoteBot" : ""));
@@ -236,7 +272,8 @@ public class CaptureService extends Service {
         recorder.start();
         log.log("recorder", "started " + out.getName()
                 + " rate=" + sampleRate + " ch=" + channels + " br=" + bitrate
-                + " ownUidOnly=" + ownUid + " endAt=" + endAtMs);
+                + " ownUidOnly=" + ownUid + " endAt=" + endAtMs
+                + " waitForHostMs=" + waitHostMs);
         push("ضبط شروع شد…");
     }
 
