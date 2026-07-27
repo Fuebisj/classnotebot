@@ -36,6 +36,10 @@ import java.io.File;
  * Chrome's Desktop site fixes it, so this WebView switches to a desktop user
  * agent for the Adobe Connect host only, and keeps the mobile one everywhere
  * else because the LMS renders better that way.
+ *
+ * Automation can always be stopped by hand: توقف اجرای خودکار aborts the
+ * navigation without touching a running recording, while توقف و ذخیره stops
+ * both and saves the file.
  */
 public class MainActivity extends Activity implements AutoRunner.Callback {
 
@@ -276,6 +280,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         Button btnSchedule = findViewById(R.id.btnSchedule);
         Button btnAutoNow = findViewById(R.id.btnAutoNow);
         Button btnAutoArchive = findViewById(R.id.btnAutoArchive);
+        Button btnCancelAuto = findViewById(R.id.btnCancelAuto);
         Button btnLogin = findViewById(R.id.btnLogin);
         Button btnCourses = findViewById(R.id.btnCourses);
         Button btnDiag = findViewById(R.id.btnDiag);
@@ -298,6 +303,15 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
         btnAutoNow.setOnClickListener(v -> startAuto(false));
         btnAutoArchive.setOnClickListener(v -> startAuto(true));
+
+        // Panic button: stop the navigation, leave any recording alone.
+        btnCancelAuto.setOnClickListener(v -> {
+            boolean was = runner.isRunning();
+            runner.cancel();
+            setStatus(was
+                    ? "اجرای خودکار متوقف شد — ضبط دست نخورد"
+                    : "اجرای خودکاری در جریان نبود");
+        });
 
         btnLogin.setOnClickListener(v ->
                 loadWithUa(cfg.str("urls.sso", "https://sso.cfu.ac.ir/servicedesk")));
@@ -331,6 +345,13 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         // on the current page. This is the fastest way to fix a failed match.
         btnDiag.setOnLongClickListener(v -> {
             probeCurrentPage();
+            return true;
+        });
+
+        // Long-press the archive button to list the archive rows and every
+        // control inside them, without clicking anything.
+        btnAutoArchive.setOnLongClickListener(v -> {
+            probeArchiveTable();
             return true;
         });
     }
@@ -443,11 +464,25 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         });
     }
 
+    /** Shows the archive rows the automation can see, and their controls. */
+    private void probeArchiveTable() {
+        web.evaluateJavascript(ArchiveJs.probeArchive(), raw -> {
+            String r = unwrap(raw);
+            log.log("probe/archive", r);
+            new AlertDialog.Builder(this)
+                    .setTitle("جدول جلسات برگزار شده")
+                    .setMessage(r)
+                    .setPositiveButton("باشد", null)
+                    .show();
+        });
+    }
+
     private void showDiagnostics() {
         String extra = "\n\nفایل تنطیمات:\n" + cfg.externalFile
                 + "\n\nوضعیت سرویس: "
                 + (CaptureService.hasProjection() ? "اجازهٔ ضبط فعال" : "اجازهٔ ضبط ندارد")
                 + "\nضبط در جریان: " + (CaptureService.isRecording() ? "بله" : "خیر")
+                + "\nاجرای خودکار: " + (runner.isRunning() ? "در جریان" : "متوقف")
                 + "\n\nUser-Agent جاری:\n" + web.getSettings().getUserAgentString();
         new AlertDialog.Builder(this)
                 .setTitle("تشخیص محیط")
