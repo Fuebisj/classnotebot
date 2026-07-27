@@ -10,9 +10,15 @@ import org.json.JSONObject;
 /**
  * Walks the LMS with no human help:
  *
- *   courses page -> course -> کلاس مجازی -> (ورود به کلاس)
+ *   courses page -> course -> کلاس مجازی -> ورود به کلاس
  *                -> [archive mode] جلسات برگزار شده -> پخش
  *                -> force media play -> tell the caller to start recording
+ *
+ * Observed on the real site: the archive table is already printed on the same
+ * page as ورود به کلاس, so the جلسات برگزار شده heading is not always a
+ * link. That step is therefore optional and the runner falls through to the
+ * play links. The site also warns that an archive can answer "Not Authorized"
+ * unless ورود به کلاس was clicked first, which is exactly the order used here.
  *
  * Each step retries, and a failed step reports the labels it actually saw so a
  * wrong button text can be corrected in config.json without rebuilding.
@@ -21,6 +27,7 @@ public class AutoRunner {
 
     public interface Callback {
         void onStatus(String text);
+        void onLoadUrl(String url);
         void onReadyToRecord(String label, long endMillis);
         void onFailed(String reason);
     }
@@ -71,7 +78,7 @@ public class AutoRunner {
 
         log.log("auto", "start course=" + courseId + " archive=" + archiveMode);
         cb.onStatus("اجرای خودکار: باز کردن صفحهٔ درس‌ها");
-        web.loadUrl(cfg.str("urls.lms", "https://lms3.cfu.ac.ir/my/courses.php"));
+        cb.onLoadUrl(cfg.str("urls.lms", "https://lms3.cfu.ac.ir/my/courses.php"));
         h.postDelayed(this::runStep, FIRST_LOAD_DELAY);
     }
 
@@ -85,18 +92,21 @@ public class AutoRunner {
                 click(cfg.array("selectors.virtualClassTexts"), "کلاس مجازی", true);
                 break;
             case 2:
-                click(cfg.array("selectors.joinTexts"), "ورود به کلاس", false);
+                // The site itself says to click this once before opening an
+                // archive, otherwise the archive replies Not Authorized.
+                click(cfg.array("selectors.joinTexts"), "ورود به کلاس", !archiveMode);
                 break;
             case 3:
                 if (archiveMode) {
-                    click(cfg.array("selectors.archiveTexts"), "جلسات برگزار شده", true);
+                    // Optional: often just a table heading, not a link.
+                    click(cfg.array("selectors.archiveTexts"), "جلسات برگزار شده", false);
                 } else {
                     step = 5;
                     h.post(this::runStep);
                 }
                 break;
             case 4:
-                click(cfg.array("selectors.playTexts"), "پخش", true);
+                click(cfg.array("selectors.playTexts"), "پخش آرشیو", true);
                 break;
             default:
                 finish();
@@ -131,7 +141,6 @@ public class AutoRunner {
                 cb.onFailed("پیدا نشد: " + what
                         + " — متن دکمه را در config.json اصلاح کنید");
             } else {
-                // Optional step, e.g. the join button may simply not exist.
                 log.log("auto/" + what, "optional step skipped");
                 step++;
                 tries = 0;

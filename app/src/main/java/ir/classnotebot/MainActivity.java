@@ -31,10 +31,11 @@ import java.io.File;
 /**
  * Phase 2: the whole run is unattended.
  *
- * An alarm fires a couple of minutes before a class, AutoRunner walks the LMS
- * to the room, recording starts by itself, and CaptureService stops and saves
- * on its own. The only thing the user must do is keep the app open and grant
- * the capture consent once per BlueStacks session.
+ * One hard-won detail: Adobe Connect refuses to run a live room for a mobile
+ * user agent and shows "Use the mobile app to join a room" instead. Turning on
+ * Chrome's Desktop site fixes it, so this WebView switches to a desktop user
+ * agent for the Adobe Connect host only, and keeps the mobile one everywhere
+ * else because the LMS renders better that way.
  */
 public class MainActivity extends Activity implements AutoRunner.Callback {
 
@@ -51,6 +52,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     private AppConfig cfg;
     private ErrorLog log;
     private AutoRunner runner;
+
+    private String uaMobile = "";
+    private String uaDesktop = "";
+    private JSONArray desktopHosts = new JSONArray();
 
     private String lastLoadedHost = "";
 
@@ -143,6 +148,11 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     }
 
     @Override
+    public void onLoadUrl(String url) {
+        loadWithUa(url);
+    }
+
+    @Override
     public void onReadyToRecord(String label, long endMillis) {
         Intent i = new Intent(this, CaptureService.class)
                 .setAction(CaptureService.ACTION_START)
@@ -176,8 +186,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         s.setSupportMultipleWindows(false);
 
-        String ua = cfg.str("userAgent", "");
-        if (!ua.isEmpty()) s.setUserAgentString(ua);
+        uaMobile = cfg.str("userAgent", "");
+        uaDesktop = cfg.str("desktopUserAgent", "");
+        desktopHosts = cfg.array("desktopUaHosts");
+        if (!uaMobile.isEmpty()) s.setUserAgentString(uaMobile);
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -188,8 +200,17 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
-                // Keep everything inside this WebView. Never hand off to Chrome,
-                // otherwise the session and the audio would leave the app.
+                String url = r.getUrl() == null ? "" : r.getUrl().toString();
+                String want = uaFor(url);
+                String have = web.getSettings().getUserAgentString();
+                if (!want.isEmpty() && !want.equals(have)) {
+                    // Adobe Connect decides mobile vs desktop from this header,
+                    // so the swap must happen before the request goes out.
+                    web.getSettings().setUserAgentString(want);
+                    log.log("ua", "switched for " + Uri.parse(url).getHost());
+                    web.loadUrl(url);
+                    return true;
+                }
                 return false;
             }
 
@@ -225,6 +246,28 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         });
     }
 
+    /** Desktop user agent for the Adobe Connect host, mobile everywhere else. */
+    private String uaFor(String url) {
+        String host = Uri.parse(url).getHost();
+        if (host == null) return uaMobile;
+        for (int i = 0; i < desktopHosts.length(); i++) {
+            String h = desktopHosts.optString(i, "");
+            if (!h.isEmpty() && host.contains(h)) {
+                return uaDesktop.isEmpty() ? uaMobile : uaDesktop;
+            }
+        }
+        return uaMobile;
+    }
+
+    /** loadUrl does not pass through shouldOverrideUrlLoading, so set UA here. */
+    private void loadWithUa(String url) {
+        String want = uaFor(url);
+        if (!want.isEmpty() && !want.equals(web.getSettings().getUserAgentString())) {
+            web.getSettings().setUserAgentString(want);
+        }
+        web.loadUrl(url);
+    }
+
     // ------------------------------------------------------------------
     // Buttons
     // ------------------------------------------------------------------
@@ -257,10 +300,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         btnAutoArchive.setOnClickListener(v -> startAuto(true));
 
         btnLogin.setOnClickListener(v ->
-                web.loadUrl(cfg.str("urls.sso", "https://sso.cfu.ac.ir/servicedesk")));
+                loadWithUa(cfg.str("urls.sso", "https://sso.cfu.ac.ir/servicedesk")));
 
         btnCourses.setOnClickListener(v ->
-                web.loadUrl(cfg.str("urls.lms", "https://lms3.cfu.ac.ir/my/courses.php")));
+                loadWithUa(cfg.str("urls.lms", "https://lms3.cfu.ac.ir/my/courses.php")));
 
         btnDiag.setOnClickListener(v -> showDiagnostics());
 
@@ -392,7 +435,8 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                         log.log("probe/labels", s);
                         new AlertDialog.Builder(this)
                                 .setTitle("آنچه روی صفحه دیده می‌شود")
-                                .setMessage("MEDIA:\n" + m + "\n\nLABELS:\n" + s)
+                                .setMessage("UA:\n" + web.getSettings().getUserAgentString()
+                                        + "\n\nMEDIA:\n" + m + "\n\nLABELS:\n" + s)
                                 .setPositiveButton("باشد", null)
                                 .show();
                     });
@@ -403,7 +447,8 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         String extra = "\n\nفایل تنطیمات:\n" + cfg.externalFile
                 + "\n\nوضعیت سرویس: "
                 + (CaptureService.hasProjection() ? "اجازهٔ ضبط فعال" : "اجازهٔ ضبط ندارد")
-                + "\nضبط در جریان: " + (CaptureService.isRecording() ? "بله" : "خیر");
+                + "\nضبط در جریان: " + (CaptureService.isRecording() ? "بله" : "خیر")
+                + "\n\nUser-Agent جاری:\n" + web.getSettings().getUserAgentString();
         new AlertDialog.Builder(this)
                 .setTitle("تشخیص محیط")
                 .setMessage(Diagnostics.report(this) + extra)

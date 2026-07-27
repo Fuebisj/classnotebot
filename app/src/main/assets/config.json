@@ -1,6 +1,8 @@
 {
   "timezone": "Asia/Tehran",
   "userAgent": "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+  "desktopUserAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  "desktopUaHosts": ["vc3.cfu.ac.ir"],
   "captureOwnUidOnly": false,
   "urls": {
     "sso": "https://sso.cfu.ac.ir/servicedesk",
@@ -26,7 +28,7 @@
       "Recording",
       "Recordings"
     ],
-    "playTexts": ["پخش", "مشاهده", "ورود", "Play", "View"],
+    "playTexts": ["پخش", "مشاهده", "نمایش آرشیو", "آرشیو", "Play", "View"],
     "forbiddenTexts": ["حضور و غیاب", "حضوروغیاب", "Attendance"]
   },
   "recording": {
