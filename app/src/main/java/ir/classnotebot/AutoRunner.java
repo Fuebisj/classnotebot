@@ -11,15 +11,21 @@ import org.json.JSONObject;
  * Walks the LMS with no human help:
  *
  *   courses page -> course -> کلاس مجازی -> ورود به کلاس
- *                -> [archive mode] play icon of one جلسات برگزار شده row
+ *                -> [live] sit in the room until the professor starts it
+ *                -> [archive] play icon of one جلسات برگزار شده row
  *                -> force media play -> tell the caller to start recording
  *
- * Observed on the real site: the archive table is already printed on the same
- * page as ورود به کلاس, its heading is not a link, and the play control is an
- * icon with no text. So in archive mode the runner clicks a table row by
- * position (ArchiveJs) and only falls back to text matching if that fails.
- * The site warns that an archive answers "Not Authorized" unless ورود به کلاس
- * was clicked first, which is exactly the order used here.
+ * Three real-site facts shaped this:
+ *
+ *  1. A live room only opens after the professor starts it by hand. Until then
+ *     the room shows a waiting screen and there is no audio at all, so the
+ *     runner stays in the room, re-checks, reloads now and then, and only asks
+ *     for recording once the waiting screen is gone.
+ *  2. The archive table is printed on the same page as ورود به کلاس, its
+ *     heading is not a link, and its play control is an icon with no text, so
+ *     archive rows are clicked by position (ArchiveJs).
+ *  3. An archive answers "Not Authorized" unless ورود به کلاس was clicked
+ *     first, which is exactly the order used here.
  *
  * Every step retries, can be cancelled at any moment, and a failed step logs
  * the labels it actually saw so a wrong text can be fixed in config.json.
@@ -47,12 +53,16 @@ public class AutoRunner {
 
     private boolean archiveMode;
     private boolean cancelled = true;
+    private boolean done = true;
     private boolean rowClickFailed;
     private String label = "";
     private long endMillis;
     private JSONArray aliases = new JSONArray();
     private int step;
     private int tries;
+
+    private long waitStartedMs;
+    private long lastReloadMs;
 
     public AutoRunner(WebView web, AppConfig cfg, ErrorLog log, Callback cb) {
         this.web = web;
@@ -62,7 +72,7 @@ public class AutoRunner {
     }
 
     public boolean isRunning() {
-        return !cancelled && step >= 0 && step < 6;
+        return !cancelled && !done;
     }
 
     /** Stops the automation immediately. Recording, if any, is untouched. */
@@ -83,9 +93,12 @@ public class AutoRunner {
         this.label = courseTitle == null ? "کلاس" : courseTitle;
         this.aliases = aliasesOf(courseId, courseTitle);
         this.cancelled = false;
+        this.done = false;
         this.rowClickFailed = false;
         this.step = 0;
         this.tries = 0;
+        this.waitStartedMs = 0;
+        this.lastReloadMs = 0;
 
         log.log("auto", "start course=" + courseId + " archive=" + archiveMode);
         cb.onStatus("اجرای خودکار: باز کردن صفحهٔ درس‌ها");
@@ -105,7 +118,7 @@ public class AutoRunner {
             case 2:
                 // The site itself says to click this once before opening an
                 // archive, otherwise the archive replies Not Authorized.
-                click(cfg.array("selectors.joinTexts"), "ورود به کلاس", !archiveMode);
+                click(cfg.array("selectors.joinTexts"), "ورود به کلاس", true);
                 break;
             case 3:
                 if (!archiveMode) {
@@ -118,11 +131,93 @@ public class AutoRunner {
                     clickArchiveRow();
                 }
                 break;
+            case 5:
+                // Live class: the room is open but the professor may not have
+                // pressed start yet.
+                waitForHost();
+                break;
             default:
-                finish();
+                ready();
                 break;
         }
     }
+
+    // ------------------------------------------------------------------
+    // Waiting for the professor to start the class
+    // ------------------------------------------------------------------
+
+    /**
+     * Stays in the room while it still shows the waiting screen. Recording only
+     * starts once the class is really running, so a class that begins half an
+     * hour late is still captured from its first minute.
+     */
+    private void waitForHost() {
+        final long maxWaitMs = cfg.integer("waitRoom.maxWaitMinutes", 45) * 60000L;
+        final long pollMs = cfg.integer("waitRoom.pollSeconds", 20) * 1000L;
+        final long reloadMs = cfg.integer("waitRoom.reloadEverySeconds", 120) * 1000L;
+        final String adobeHost = cfg.str("urls.adobeHost", "vc3.cfu.ac.ir");
+
+        long now = System.currentTimeMillis();
+        if (waitStartedMs == 0) {
+            waitStartedMs = now;
+            lastReloadMs = now;
+            log.log("auto/room", "entered room, watching for class start");
+        }
+
+        final long waited = now - waitStartedMs;
+
+        if (waited >= maxWaitMs) {
+            log.log("auto/room", "host never started the class within " + maxWaitMs + "ms");
+            cancelled = true;
+            done = true;
+            cb.onFailed("استاد تا "
+                    + (maxWaitMs / 60000L) + " دقیقه کلاس را شروع نکرد");
+            return;
+        }
+
+        // A dropped session or a Not Authorized page throws us out of the room.
+        String current = web.getUrl() == null ? "" : web.getUrl();
+        if (!current.isEmpty() && !current.contains(adobeHost)) {
+            log.log("auto/room", "no longer in the room, clicking ورود به کلاس again");
+            cb.onStatus("از اتاق خارج شدیم — دوباره ورود به کلاس");
+            step = 2;
+            tries = 0;
+            h.postDelayed(this::runStep, RETRY_DELAY);
+            return;
+        }
+
+        web.evaluateJavascript(RoomWatch.probeRoom(cfg.array("waitRoom.texts")), raw -> {
+            if (cancelled) return;
+            String r = raw == null ? "" : raw;
+            boolean waiting = r.contains("waiting\\\":true") || r.contains("\"waiting\":true");
+            boolean emptyPage = r.contains("\"len\":0") || r.contains("len\\\":0");
+
+            long mins = (System.currentTimeMillis() - waitStartedMs) / 60000L;
+
+            if (!waiting && !emptyPage) {
+                log.log("auto/room", "class is live after " + mins + " min: " + r);
+                step = 6;
+                h.post(this::runStep);
+                return;
+            }
+
+            cb.onStatus("در اتاق کلاس هستیم — استاد هنوز کلاس را شروع نکرده ("
+                    + mins + " دقیقه انتطار)");
+
+            long since = System.currentTimeMillis() - lastReloadMs;
+            if (since >= reloadMs) {
+                // Some waiting screens never refresh themselves.
+                lastReloadMs = System.currentTimeMillis();
+                log.log("auto/room", "reloading the waiting room");
+                web.reload();
+                h.postDelayed(this::runStep, Math.max(pollMs, 8000));
+            } else {
+                h.postDelayed(this::runStep, pollMs);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
 
     /** Clicks the play icon of one archive row, chosen by position. */
     private void clickArchiveRow() {
@@ -137,7 +232,7 @@ public class AutoRunner {
             log.log("auto/archive-row", (ok ? "clicked " : "failed ") + r);
 
             if (ok) {
-                step = 4;
+                step = 6;
                 tries = 0;
                 h.postDelayed(this::runStep, STEP_DELAY);
                 return;
@@ -179,6 +274,7 @@ public class AutoRunner {
             } else if (required) {
                 log.log("auto/" + what, "labels seen: " + r);
                 cancelled = true;
+                done = true;
                 cb.onFailed("پیدا نشد: " + what
                         + " — متن دکمه را در config.json اصلاح کنید");
             } else {
@@ -190,13 +286,15 @@ public class AutoRunner {
         });
     }
 
-    private void finish() {
+    /** The class is really running: unmute anything playable and record. */
+    private void ready() {
         if (cancelled) return;
-        step = 6;
+        step = 7;
         web.evaluateJavascript(Automation.forcePlay(), r -> log.log("auto", "forcePlay -> " + r));
         h.postDelayed(() -> {
             if (cancelled) return;
-            cb.onStatus("اجرای خودکار: ورود انجام شد — شروع ضبط");
+            done = true;
+            cb.onStatus("کلاس در جریان است — شروع ضبط");
             cb.onReadyToRecord(label, endMillis);
         }, 4000);
     }
