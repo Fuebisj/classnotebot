@@ -18,6 +18,27 @@
             android:padding="4dp">
 
             <Button
+                android:id="@+id/btnSchedule"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:text="برنامهٔ هفتگی" />
+
+            <Button
+                android:id="@+id/btnAutoNow"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:text="اجرای خودکار الآن" />
+
+            <Button
+                android:id="@+id/btnAutoArchive"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textSize="12sp"
+                android:text="اجرای آرشیو" />
+
+            <Button
                 android:id="@+id/btnLogin"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -29,7 +50,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:textSize="12sp"
-                android:text="صفحلهٔ درس‌ها" />
+                android:text="صفحهٔ درس‌ها" />
 
             <Button
                 android:id="@+id/btnDiag"

@@ -39,7 +39,7 @@
     "silenceStopMinutes": 5,
     "silenceDetectionStartAfterMinutes": 15,
     "hardLimitMinutes": 200,
-    "silenceRmsThreshold": 90.0
+    "silenceRmsThreshold": 15.0
   },
   "courses": [
     {

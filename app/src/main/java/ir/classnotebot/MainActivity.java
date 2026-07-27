@@ -10,13 +10,12 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
-import android.view.View;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.PermissionRequest;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -30,24 +29,28 @@ import org.json.JSONArray;
 import java.io.File;
 
 /**
- * Phase 1 test harness.
+ * Phase 2: the whole run is unattended.
  *
- * Purpose is to prove five things before any scheduling code is written:
- *   1. the site loads inside a mobile WebView
- *   2. login and cookies survive
- *   3. an archived session plays inside the WebView
- *   4. AudioPlaybackCapture receives that audio
- *   5. the resulting M4A is valid and audible
+ * An alarm fires a couple of minutes before a class, AutoRunner walks the LMS
+ * to the room, recording starts by itself, and CaptureService stops and saves
+ * on its own. The only thing the user must do is keep the app open and grant
+ * the capture consent once per BlueStacks session.
  */
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements AutoRunner.Callback {
+
+    public static final String ACTION_AUTORUN = "ir.classnotebot.AUTORUN";
 
     private static final int REQ_PROJECTION = 7001;
     private static final int REQ_PERMS = 7002;
+
+    /** Set while the activity is alive so an alarm can be handled in place. */
+    private static MainActivity live;
 
     private WebView web;
     private TextView status;
     private AppConfig cfg;
     private ErrorLog log;
+    private AutoRunner runner;
 
     private String lastLoadedHost = "";
 
@@ -63,13 +66,16 @@ public class MainActivity extends Activity {
         web = findViewById(R.id.web);
         status = findViewById(R.id.txtStatus);
 
+        // Keep the screen on so BlueStacks never idles out mid class.
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
         setupWebView();
+        runner = new AutoRunner(web, cfg, log, this);
         wireButtons();
         requestRuntimePermissions();
 
         CaptureService.setStatusListener(text -> runOnUiThread(() -> status.setText(text)));
 
-        // CRITICAL FIX #1 - fail loudly instead of silently.
         if (!Diagnostics.playbackCaptureSupported()) {
             new AlertDialog.Builder(this)
                     .setTitle("این نسخهٔ Android مناسب نیست")
@@ -78,9 +84,77 @@ public class MainActivity extends Activity {
                     .show();
         }
 
+        live = this;
+
         setStatus("آماده | Android API " + Build.VERSION.SDK_INT
                 + " | ضبط داخلی: "
                 + (Diagnostics.playbackCaptureSupported() ? "پشتیبانی می‌شود" : "پشتیبانی نمی‌شود"));
+
+        handleAutoIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleAutoIntent(intent);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (live == this) live = null;
+        super.onDestroy();
+    }
+
+    /** Called by AlarmReceiver. Returns false when the app is not running. */
+    public static boolean deliverAuto(Intent intent) {
+        final MainActivity m = live;
+        if (m == null) return false;
+        m.runOnUiThread(() -> m.handleAutoIntent(intent));
+        return true;
+    }
+
+    private void handleAutoIntent(Intent intent) {
+        if (intent == null || !ACTION_AUTORUN.equals(intent.getAction())) return;
+
+        String id = intent.getStringExtra(Scheduler.EXTRA_COURSE_ID);
+        String title = intent.getStringExtra(Scheduler.EXTRA_COURSE_TITLE);
+        long end = intent.getLongExtra(Scheduler.EXTRA_END_MILLIS, 0L);
+
+        log.log("auto", "autorun requested for " + id);
+
+        if (!CaptureService.hasProjection()) {
+            setStatus("وقت کلاس رسید ولی اجازهٔ ضبط فعال نیست — دکمهٔ فعال‌سازی ضبط را بزنید");
+            log.log("auto", "no projection consent at class time");
+        }
+
+        runner.cancel();
+        runner = new AutoRunner(web, cfg, log, this);
+        runner.start(id, title, end, false);
+    }
+
+    // ------------------------------------------------------------------
+    // AutoRunner callbacks
+    // ------------------------------------------------------------------
+
+    @Override
+    public void onStatus(String text) {
+        setStatus(text);
+    }
+
+    @Override
+    public void onReadyToRecord(String label, long endMillis) {
+        Intent i = new Intent(this, CaptureService.class)
+                .setAction(CaptureService.ACTION_START)
+                .putExtra(CaptureService.EXTRA_LABEL, label)
+                .putExtra(CaptureService.EXTRA_END_MILLIS, endMillis);
+        startService(i);
+    }
+
+    @Override
+    public void onFailed(String reason) {
+        setStatus("اجرای خودکار متوقف شد — " + reason);
+        log.log("auto", "failed: " + reason);
     }
 
     // ------------------------------------------------------------------
@@ -129,7 +203,6 @@ public class MainActivity extends Activity {
 
             @Override
             public void onReceivedSslError(WebView v, SslErrorHandler handler, SslError error) {
-                // CRITICAL FIX #2 - report instead of silently blanking.
                 String host = error.getUrl() == null ? "?" : ErrorLog.safeUrl(error.getUrl());
                 log.log("ssl", "SSL error " + error.getPrimaryError() + " on " + host);
                 handler.cancel();
@@ -141,7 +214,6 @@ public class MainActivity extends Activity {
         web.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(PermissionRequest request) {
-                // The site may ask for mic/camera. Granting keeps Adobe Connect happy.
                 runOnUiThread(() -> request.grant(request.getResources()));
             }
 
@@ -158,6 +230,9 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
 
     private void wireButtons() {
+        Button btnSchedule = findViewById(R.id.btnSchedule);
+        Button btnAutoNow = findViewById(R.id.btnAutoNow);
+        Button btnAutoArchive = findViewById(R.id.btnAutoArchive);
         Button btnLogin = findViewById(R.id.btnLogin);
         Button btnCourses = findViewById(R.id.btnCourses);
         Button btnDiag = findViewById(R.id.btnDiag);
@@ -166,6 +241,20 @@ public class MainActivity extends Activity {
         Button btnStop = findViewById(R.id.btnStop);
         Button btnFiles = findViewById(R.id.btnFiles);
         Button btnLog = findViewById(R.id.btnLog);
+
+        btnSchedule.setOnClickListener(v -> {
+            String summary = Scheduler.schedule(this, cfg);
+            new AlertDialog.Builder(this)
+                    .setTitle("برنامهٔ هفتگی فعال شد")
+                    .setMessage(summary
+                            + "\nبرنامه باید باز بماند و اجازهٔ ضبط فعال باشد.")
+                    .setPositiveButton("باشد", null)
+                    .show();
+            setStatus("برنامهٔ هفتگی فعال است");
+        });
+
+        btnAutoNow.setOnClickListener(v -> startAuto(false));
+        btnAutoArchive.setOnClickListener(v -> startAuto(true));
 
         btnLogin.setOnClickListener(v ->
                 web.loadUrl(cfg.str("urls.sso", "https://sso.cfu.ac.ir/servicedesk")));
@@ -178,16 +267,18 @@ public class MainActivity extends Activity {
         btnGrant.setOnClickListener(v -> requestProjection());
 
         btnStart.setOnClickListener(v -> {
-            // Nudge any media element first, then start capturing.
             web.evaluateJavascript(Automation.forcePlay(), r -> log.log("media", "forcePlay -> " + r));
             Intent i = new Intent(this, CaptureService.class)
                     .setAction(CaptureService.ACTION_START)
-                    .putExtra(CaptureService.EXTRA_LABEL, "تست");
+                    .putExtra(CaptureService.EXTRA_LABEL, "دستی");
             startService(i);
         });
 
-        btnStop.setOnClickListener(v -> startService(new Intent(this, CaptureService.class)
-                .setAction(CaptureService.ACTION_STOP)));
+        btnStop.setOnClickListener(v -> {
+            runner.cancel();
+            startService(new Intent(this, CaptureService.class)
+                    .setAction(CaptureService.ACTION_STOP));
+        });
 
         btnFiles.setOnClickListener(v -> showFiles());
 
@@ -199,6 +290,23 @@ public class MainActivity extends Activity {
             probeCurrentPage();
             return true;
         });
+    }
+
+    /** Runs the whole navigation now, using the class that is in progress. */
+    private void startAuto(boolean archiveMode) {
+        Object[] slot = Scheduler.currentSlot(cfg);
+        boolean scheduled = slot != null;
+        if (slot == null) slot = Scheduler.firstCourse(cfg, 120);
+        if (slot == null) {
+            setStatus("هیچ درسی در config.json تعریف نشده");
+            return;
+        }
+        if (!scheduled) {
+            setStatus("الآن کلاسی در برنامه نیست — اولین درس امتحان می‌شود");
+        }
+        runner.cancel();
+        runner = new AutoRunner(web, cfg, log, this);
+        runner.start((String) slot[0], (String) slot[1], (Long) slot[2], archiveMode);
     }
 
     // ------------------------------------------------------------------
@@ -260,12 +368,11 @@ public class MainActivity extends Activity {
 
     private void checkSession() {
         web.evaluateJavascript(Automation.probeSession(), raw -> {
-            log.log("session", "probe " + unwrap(raw));
             String r = unwrap(raw);
-            String authHost = cfg.str("urls.authHost", "auth.cfu.ac.ir");
-            boolean expired = r.contains("\"loginForm\":true")
-                    || lastLoadedHost.contains("sso.cfu.ac.ir")
-                    || lastLoadedHost.contains(authHost);
+            log.log("session", "probe " + r);
+            // Only a real password field means the session is gone. Being on the
+            // SSO host is normal, because the portal itself lives there.
+            boolean expired = r.contains("\"loginForm\":true");
             if (expired) {
                 setStatus("نشست ورود معتبر نیست — لطفاً دستی وارد شوید");
             }
@@ -275,7 +382,6 @@ public class MainActivity extends Activity {
     private void probeCurrentPage() {
         JSONArray clickable = cfg.array("selectors.clickable");
         JSONArray forbidden = cfg.array("selectors.forbiddenTexts");
-        // Dry run: report what the matcher can see, without clicking anything.
         web.evaluateJavascript(Automation.probeMedia(), media -> {
             String m = unwrap(media);
             log.log("probe/media", m);

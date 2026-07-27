@@ -30,10 +30,9 @@ import java.util.Locale;
  * Holds the MediaProjection session for the whole app lifetime and owns the
  * recorder.
  *
- * Why a long-lived service: the MediaProjection consent dialog cannot be
- * suppressed, but a single granted session can be reused for many recordings
- * as long as the process and the service stay alive. Granting once at app
- * start therefore gives unattended recording for every class that day.
+ * Phase 2 adds unattended stopping: a recording ends by itself when the class
+ * end time passes, when the audio has been silent long enough, or when the hard
+ * limit is hit. Nobody has to press anything.
  */
 public class CaptureService extends Service {
 
@@ -44,6 +43,7 @@ public class CaptureService extends Service {
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_RESULT_DATA = "resultData";
     public static final String EXTRA_LABEL = "label";
+    public static final String EXTRA_END_MILLIS = "endMillis";
 
     private static final String CHANNEL_ID = "classnotebot";
     private static final int NOTIF_ID = 1001;
@@ -61,6 +61,8 @@ public class CaptureService extends Service {
     private volatile String statusLine = "سرویس فعال است";
     private volatile long lastLoudMs = 0;
     private volatile long startedAtMs = 0;
+    private volatile long endAtMs = 0;
+    private volatile boolean autoStopping = false;
 
     public interface StatusListener {
         void onStatus(String text);
@@ -106,7 +108,8 @@ public class CaptureService extends Service {
                 Intent data = intent.getParcelableExtra(EXTRA_RESULT_DATA);
                 initProjection(code, data);
             } else if (ACTION_START.equals(action)) {
-                startRecording(intent.getStringExtra(EXTRA_LABEL));
+                startRecording(intent.getStringExtra(EXTRA_LABEL),
+                        intent.getLongExtra(EXTRA_END_MILLIS, 0L));
             } else if (ACTION_STOP.equals(action)) {
                 stopRecording();
             }
@@ -142,7 +145,7 @@ public class CaptureService extends Service {
         push("اجازهٔ ضبط فعال است — آمادهٔ ضبط");
     }
 
-    private void startRecording(String label) throws Exception {
+    private void startRecording(String label, long endMillis) throws Exception {
         if (projection == null) {
             push("ابتدا دکمهٔ فعال‌سازی ضبط را بزنید");
             return;
@@ -164,21 +167,52 @@ public class CaptureService extends Service {
         int channels = cfg.integer("recording.channels", 1);
         int bitrate = cfg.integer("recording.bitrate", 64000);
         boolean ownUid = cfg.bool("captureOwnUidOnly", false);
-        final double silenceThreshold = cfg.dbl("recording.silenceRmsThreshold", 90.0);
+        final double silenceThreshold = cfg.dbl("recording.silenceRmsThreshold", 15.0);
+
+        final long tolMs = cfg.integer("recording.endToleranceMinutes", 20) * 60000L;
+        final long silStopMs = cfg.integer("recording.silenceStopMinutes", 5) * 60000L;
+        final long silAfterMs =
+                cfg.integer("recording.silenceDetectionStartAfterMinutes", 15) * 60000L;
+        final long hardMs = cfg.integer("recording.hardLimitMinutes", 200) * 60000L;
 
         startedAtMs = System.currentTimeMillis();
         lastLoudMs = startedAtMs;
+        endAtMs = endMillis;
+        autoStopping = false;
 
         recorder = new AacRecorder(projection, out, sampleRate, channels, bitrate, ownUid,
                 new AacRecorder.Listener() {
                     @Override
                     public void onLevel(double rms, long elapsedMs, long bytes) {
-                        if (rms > silenceThreshold) lastLoudMs = System.currentTimeMillis();
+                        long now = System.currentTimeMillis();
+                        if (rms > silenceThreshold) lastLoudMs = now;
+
                         long sec = elapsedMs / 1000;
-                        String silent = (System.currentTimeMillis() - lastLoudMs) / 1000 + "s";
+                        long silentMs = now - lastLoudMs;
                         push(String.format(Locale.US,
-                                "ضبط %02d:%02d | RMS %.0f | سکوت %s | %d KB",
-                                sec / 60, sec % 60, rms, silent, bytes / 1024));
+                                "ضبط %02d:%02d | RMS %.0f | سکوت %ds | %d KB",
+                                sec / 60, sec % 60, rms, silentMs / 1000, bytes / 1024));
+
+                        if (autoStopping) return;
+
+                        String why = null;
+                        if (endAtMs > 0 && now > endAtMs + tolMs) {
+                            why = "پایان زمان کلاس";
+                        } else if (elapsedMs >= hardMs) {
+                            why = "سقف مدت ضبط";
+                        } else if (elapsedMs >= silAfterMs && silentMs >= silStopMs) {
+                            why = "سکوت طولانی";
+                        }
+
+                        if (why != null) {
+                            autoStopping = true;
+                            final String reason = why;
+                            log.log("autostop", "stopping because " + reason);
+                            main.post(() -> {
+                                push("توقف خودکار: " + reason);
+                                stopRecording();
+                            });
+                        }
                     }
 
                     @Override
@@ -202,7 +236,7 @@ public class CaptureService extends Service {
         recorder.start();
         log.log("recorder", "started " + out.getName()
                 + " rate=" + sampleRate + " ch=" + channels + " br=" + bitrate
-                + " ownUidOnly=" + ownUid);
+                + " ownUidOnly=" + ownUid + " endAt=" + endAtMs);
         push("ضبط شروع شد…");
     }
 
