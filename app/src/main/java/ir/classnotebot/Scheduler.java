@@ -21,6 +21,13 @@ import java.util.TimeZone;
  * Every slot gets its own alarm that fires LEAD_MINUTES before the class starts
  * so the navigation has time to reach the room. After an alarm fires, the whole
  * table is rebuilt, which naturally moves the fired slot to next week.
+ *
+ * That rebuild is exactly where a nasty loop used to live. The alarm fires two
+ * minutes before the class, so at rebuild time the class start is still in the
+ * future and the same slot was scheduled again for a moment that had already
+ * passed. AlarmManager delivers a past alarm immediately, so the class kept
+ * restarting itself. Every alarm time is therefore now forced into the future
+ * before it is registered.
  */
 public class Scheduler {
 
@@ -30,6 +37,11 @@ public class Scheduler {
 
     /** Fire the alarm this many minutes before the official start time. */
     private static final int LEAD_MINUTES = 2;
+
+    private static final long WEEK_MS = 7L * 24 * 60 * 60 * 1000;
+
+    /** An alarm must be at least this far ahead to be worth registering. */
+    private static final long MIN_AHEAD_MS = 30000;
 
     /** Rebuilds every weekly alarm. Returns a human readable summary. */
     public static String schedule(Context ctx, AppConfig cfg) {
@@ -57,10 +69,30 @@ public class Scheduler {
                 int dow = dayOfWeek(s.optString("day"));
                 if (dow < 0) continue;
 
-                long start = nextOccurrence(tz, dow, s.optString("start"));
-                long end = start + minutesOf(s.optString("end")) * 60000L
-                        - minutesOf(s.optString("start")) * 60000L;
+                int startMin = minutesOf(s.optString("start"));
+                int endMin = minutesOf(s.optString("end"));
+                if (endMin <= startMin) {
+                    log.log("scheduler", "skipping bad slot " + title + " "
+                            + s.optString("start") + "-" + s.optString("end"));
+                    continue;
+                }
+                long durationMs = (endMin - startMin) * 60000L;
+
+                long start = nextOccurrence(tz, dow, startMin);
                 long fireAt = start - LEAD_MINUTES * 60000L;
+
+                // Never register a moment that has already passed: AlarmManager
+                // would deliver it at once and the class would restart in a loop.
+                long now = System.currentTimeMillis();
+                int hop = 0;
+                while (fireAt <= now + MIN_AHEAD_MS && hop < 4) {
+                    start += WEEK_MS;
+                    fireAt = start - LEAD_MINUTES * 60000L;
+                    hop++;
+                }
+                if (fireAt <= now + MIN_AHEAD_MS) continue;
+
+                long end = start + durationMs;
 
                 Intent it = new Intent(ctx, AlarmReceiver.class)
                         .setAction(MainActivity.ACTION_AUTORUN)
@@ -74,7 +106,7 @@ public class Scheduler {
                 setExact(am, fireAt, pi);
                 count++;
 
-                sb.append(fmt(tz, start)).append("  —  ").append(title).append('\n');
+                sb.append(fmt(tz, start)).append("  \u2014  ").append(title).append('\n');
             }
         }
 
@@ -106,11 +138,13 @@ public class Scheduler {
                 if (dayOfWeek(s.optString("day")) != today) continue;
                 int a = minutesOf(s.optString("start"));
                 int b = minutesOf(s.optString("end"));
+                if (b <= a) continue;
                 if (nowMin >= a && nowMin < b) {
                     Calendar endCal = Calendar.getInstance(tz);
                     endCal.set(Calendar.HOUR_OF_DAY, b / 60);
                     endCal.set(Calendar.MINUTE, b % 60);
                     endCal.set(Calendar.SECOND, 0);
+                    endCal.set(Calendar.MILLISECOND, 0);
                     return new Object[]{c.optString("id"), c.optString("title"),
                             endCal.getTimeInMillis()};
                 }
@@ -142,11 +176,10 @@ public class Scheduler {
         }
     }
 
-    private static long nextOccurrence(TimeZone tz, int dayOfWeek, String hhmm) {
+    private static long nextOccurrence(TimeZone tz, int dayOfWeek, int startMin) {
         Calendar cal = Calendar.getInstance(tz);
-        int mins = minutesOf(hhmm);
-        cal.set(Calendar.HOUR_OF_DAY, mins / 60);
-        cal.set(Calendar.MINUTE, mins % 60);
+        cal.set(Calendar.HOUR_OF_DAY, startMin / 60);
+        cal.set(Calendar.MINUTE, startMin % 60);
         cal.set(Calendar.SECOND, 0);
         cal.set(Calendar.MILLISECOND, 0);
 

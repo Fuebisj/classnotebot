@@ -24,6 +24,12 @@ import java.nio.ByteBuffer;
  *
  * Also computes a running RMS level so the caller can implement silence-based
  * auto-stop without decoding the encoded stream again.
+ *
+ * Shutdown matters here: the encoder still holds a few hundred milliseconds of
+ * audio when recording stops, so after the end-of-stream marker the output is
+ * drained with a real timeout until the encoder reports EOS. Draining with a
+ * zero timeout, as this once did, closed the muxer early and clipped the tail
+ * of every recording.
  */
 @SuppressLint("MissingPermission")
 public class AacRecorder {
@@ -51,6 +57,7 @@ public class AacRecorder {
     private MediaMuxer muxer;
     private int trackIndex = -1;
     private boolean muxerStarted = false;
+    private boolean sawEos = false;
 
     public AacRecorder(MediaProjection projection,
                        File outFile,
@@ -139,6 +146,7 @@ public class AacRecorder {
         muxer = new MediaMuxer(outFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
 
         running = true;
+        sawEos = false;
         record.startRecording();
 
         worker = new Thread(this::loop, "aac-recorder");
@@ -160,12 +168,12 @@ public class AacRecorder {
                 if (read > 0) {
                     // ---- level metering (RMS on PCM16 little endian) ----
                     double sum = 0;
-                    int frames = read / 2;
+                    int samples = read / 2;
                     for (int i = 0; i + 1 < read; i += 2) {
                         short s = (short) ((buf[i] & 0xff) | (buf[i + 1] << 8));
                         sum += (double) s * s;
                     }
-                    double rms = frames > 0 ? Math.sqrt(sum / frames) : 0;
+                    double rms = samples > 0 ? Math.sqrt(sum / samples) : 0;
 
                     // ---- feed encoder ----
                     int inIdx = codec.dequeueInputBuffer(10000);
@@ -180,7 +188,7 @@ public class AacRecorder {
                         }
                     }
 
-                    bytesWritten += drain(info);
+                    bytesWritten += drain(info, 0);
 
                     long elapsed = (System.nanoTime() - startNs) / 1000000L;
                     if (elapsed - lastReport > 1000) {
@@ -192,14 +200,20 @@ public class AacRecorder {
                 }
             }
 
-            // signal end of stream
-            int inIdx = codec.dequeueInputBuffer(20000);
+            // Tell the encoder there is no more input.
+            int inIdx = codec.dequeueInputBuffer(200000);
             if (inIdx >= 0) {
                 codec.queueInputBuffer(inIdx, 0, 0,
                         totalSamples * 1000000L / (sampleRate * channels),
                         MediaCodec.BUFFER_FLAG_END_OF_STREAM);
             }
-            drain(info);
+
+            // Keep draining until the encoder confirms EOS, so the last seconds
+            // of the class are not thrown away.
+            long deadline = System.currentTimeMillis() + 5000;
+            while (!sawEos && System.currentTimeMillis() < deadline) {
+                bytesWritten += drain(info, 50000);
+            }
 
         } catch (Throwable t) {
             if (listener != null) listener.onError("record-loop", t);
@@ -211,10 +225,10 @@ public class AacRecorder {
     }
 
     /** Returns number of encoded bytes muxed in this pass. */
-    private long drain(MediaCodec.BufferInfo info) {
+    private long drain(MediaCodec.BufferInfo info, long timeoutUs) {
         long written = 0;
         while (true) {
-            int outIdx = codec.dequeueOutputBuffer(info, 0);
+            int outIdx = codec.dequeueOutputBuffer(info, timeoutUs);
             if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                 break;
             } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -233,7 +247,10 @@ public class AacRecorder {
                     written += info.size;
                 }
                 codec.releaseOutputBuffer(outIdx, false);
-                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
+                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    sawEos = true;
+                    break;
+                }
             }
         }
         return written;
