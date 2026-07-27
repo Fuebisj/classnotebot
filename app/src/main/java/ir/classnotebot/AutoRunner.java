@@ -11,17 +11,18 @@ import org.json.JSONObject;
  * Walks the LMS with no human help:
  *
  *   courses page -> course -> کلاس مجازی -> ورود به کلاس
- *                -> [archive mode] جلسات برگزار شده -> پخش
+ *                -> [archive mode] play icon of one جلسات برگزار شده row
  *                -> force media play -> tell the caller to start recording
  *
  * Observed on the real site: the archive table is already printed on the same
- * page as ورود به کلاس, so the جلسات برگزار شده heading is not always a
- * link. That step is therefore optional and the runner falls through to the
- * play links. The site also warns that an archive can answer "Not Authorized"
- * unless ورود به کلاس was clicked first, which is exactly the order used here.
+ * page as ورود به کلاس, its heading is not a link, and the play control is an
+ * icon with no text. So in archive mode the runner clicks a table row by
+ * position (ArchiveJs) and only falls back to text matching if that fails.
+ * The site warns that an archive answers "Not Authorized" unless ورود به کلاس
+ * was clicked first, which is exactly the order used here.
  *
- * Each step retries, and a failed step reports the labels it actually saw so a
- * wrong button text can be corrected in config.json without rebuilding.
+ * Every step retries, can be cancelled at any moment, and a failed step logs
+ * the labels it actually saw so a wrong text can be fixed in config.json.
  */
 public class AutoRunner {
 
@@ -33,6 +34,7 @@ public class AutoRunner {
     }
 
     private static final int MAX_TRIES = 12;
+    private static final int ROW_TRIES = 6;
     private static final long RETRY_DELAY = 2500;
     private static final long STEP_DELAY = 3500;
     private static final long FIRST_LOAD_DELAY = 7000;
@@ -44,7 +46,8 @@ public class AutoRunner {
     private final Handler h = new Handler(Looper.getMainLooper());
 
     private boolean archiveMode;
-    private boolean cancelled;
+    private boolean cancelled = true;
+    private boolean rowClickFailed;
     private String label = "";
     private long endMillis;
     private JSONArray aliases = new JSONArray();
@@ -62,17 +65,25 @@ public class AutoRunner {
         return !cancelled && step >= 0 && step < 6;
     }
 
+    /** Stops the automation immediately. Recording, if any, is untouched. */
     public void cancel() {
+        boolean was = isRunning();
         cancelled = true;
         h.removeCallbacksAndMessages(null);
+        if (was) {
+            log.log("auto", "cancelled by user at step " + step);
+            cb.onStatus("اجرای خودکار متوقف شد");
+        }
     }
 
     public void start(String courseId, String courseTitle, long endMillis, boolean archiveMode) {
+        cancel();
         this.archiveMode = archiveMode;
         this.endMillis = endMillis;
         this.label = courseTitle == null ? "کلاس" : courseTitle;
         this.aliases = aliasesOf(courseId, courseTitle);
         this.cancelled = false;
+        this.rowClickFailed = false;
         this.step = 0;
         this.tries = 0;
 
@@ -97,21 +108,51 @@ public class AutoRunner {
                 click(cfg.array("selectors.joinTexts"), "ورود به کلاس", !archiveMode);
                 break;
             case 3:
-                if (archiveMode) {
-                    // Optional: often just a table heading, not a link.
-                    click(cfg.array("selectors.archiveTexts"), "جلسات برگزار شده", false);
-                } else {
+                if (!archiveMode) {
                     step = 5;
                     h.post(this::runStep);
+                } else if (rowClickFailed) {
+                    // Last resort: a textual play link.
+                    click(cfg.array("selectors.playTexts"), "پخش آرشیو", true);
+                } else {
+                    clickArchiveRow();
                 }
-                break;
-            case 4:
-                click(cfg.array("selectors.playTexts"), "پخش آرشیو", true);
                 break;
             default:
                 finish();
                 break;
         }
+    }
+
+    /** Clicks the play icon of one archive row, chosen by position. */
+    private void clickArchiveRow() {
+        int rowIndex = cfg.integer("archive.rowIndex", -1);
+        cb.onStatus("اجرای خودکار: باز کردن جلسهٔ آرشیوی‌شده… (تلاش "
+                + (tries + 1) + ")");
+
+        web.evaluateJavascript(ArchiveJs.clickArchiveRow(rowIndex), raw -> {
+            if (cancelled) return;
+            String r = raw == null ? "" : raw;
+            boolean ok = r.contains("ok\\\":true") || r.contains("\"ok\":true");
+            log.log("auto/archive-row", (ok ? "clicked " : "failed ") + r);
+
+            if (ok) {
+                step = 4;
+                tries = 0;
+                h.postDelayed(this::runStep, STEP_DELAY);
+                return;
+            }
+
+            tries++;
+            if (tries < ROW_TRIES) {
+                h.postDelayed(this::runStep, RETRY_DELAY);
+            } else {
+                rowClickFailed = true;
+                tries = 0;
+                log.log("auto/archive-row", "giving up on the table, trying play texts");
+                h.postDelayed(this::runStep, RETRY_DELAY);
+            }
+        });
     }
 
     private void click(JSONArray wanted, final String what, final boolean required) {
