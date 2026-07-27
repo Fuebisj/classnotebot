@@ -40,10 +40,13 @@ import java.util.Locale;
  * recording stops and the useless file is deleted instead of being published.
  *
  * Because recording always starts on its own, the decision to keep it is made
- * afterwards. Three commands cover that:
+ * afterwards:
  *   ACTION_STOP          stop and keep the file
  *   ACTION_STOP_DISCARD  stop and throw the file away (I attended after all)
  *   ACTION_RESTART       throw away what exists and record from this moment on
+ *   ACTION_ROLL          keep what exists and immediately open a new file,
+ *                        used when one class ends and the next one begins in
+ *                        the very same room
  */
 public class CaptureService extends Service {
 
@@ -52,6 +55,7 @@ public class CaptureService extends Service {
     public static final String ACTION_STOP = "stop";
     public static final String ACTION_STOP_DISCARD = "stopDiscard";
     public static final String ACTION_RESTART = "restart";
+    public static final String ACTION_ROLL = "roll";
 
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_RESULT_DATA = "resultData";
@@ -139,8 +143,11 @@ public class CaptureService extends Service {
                     push("ضبطی در جریان نیست");
                 }
             } else if (ACTION_RESTART.equals(action)) {
-                restartFresh(intent.getStringExtra(EXTRA_LABEL),
-                        intent.getLongExtra(EXTRA_END_MILLIS, 0L));
+                rollOver(intent.getStringExtra(EXTRA_LABEL),
+                        intent.getLongExtra(EXTRA_END_MILLIS, 0L), true);
+            } else if (ACTION_ROLL.equals(action)) {
+                rollOver(intent.getStringExtra(EXTRA_LABEL),
+                        intent.getLongExtra(EXTRA_END_MILLIS, 0L), false);
             }
         } catch (Throwable t) {
             log.log("service", "onStartCommand failed: " + action, t);
@@ -150,19 +157,23 @@ public class CaptureService extends Service {
     }
 
     /**
-     * Drops whatever has been recorded so far and starts a brand new file from
-     * this moment. Used when the class turns out to be worth keeping only from
-     * here on.
+     * Closes the current file and immediately opens a new one.
+     *
+     * @param drop true drops the old part (I only want the class from here on),
+     *             false keeps it (one class ended and the next just began in the
+     *             same room, so each class still gets its own file).
      */
-    private void restartFresh(String label, long endMillis) throws Exception {
+    private void rollOver(String label, long endMillis, boolean drop) throws Exception {
         if (label != null && !label.isEmpty()) lastLabel = label;
         if (endMillis > 0) endAtMs = endMillis;
 
         if (isRecording()) {
-            discardOnFinish = true;
+            discardOnFinish = drop;
             restartAfterFinish = true;
-            log.log("recorder", "restarting: old part dropped, new file from now");
-            push("بخش قبلی حذف شد — ضبط تازه از این لحظه");
+            log.log("recorder", "rolling over, dropOld=" + drop + " newLabel=" + lastLabel);
+            push(drop
+                    ? "بخش قبلی حذف شد — ضبط تازه از این لحظه"
+                    : "جلسهٔ قبلی ذخیره شد — ضبط جلسهٔ بعدی شروع شد");
             stopRecording();
         } else {
             startRecording(lastLabel, endAtMs);
@@ -253,7 +264,7 @@ public class CaptureService extends Service {
 
                         if (firstLoudMs == 0) {
                             push(String.format(Locale.US,
-                                    "در انتظار استاد %02d:%02d | RMS %.0f | %d KB",
+                                    "در انتطار استاد %02d:%02d | RMS %.0f | %d KB",
                                     sec / 60, sec % 60, rms, bytes / 1024));
                         } else {
                             push(String.format(Locale.US,

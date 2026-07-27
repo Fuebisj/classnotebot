@@ -42,6 +42,10 @@ import java.io.File;
  *   توقف بدون ذخیره   stop and throw it away, I am attending myself
  *   ضبط از این لحظه    drop what exists and record from now on
  *   توقف اجرای خودکار  abort the navigation, leave the recording alone
+ *
+ * Back to back classes (14-16 then 16-18) are handled without leaving the room:
+ * the alarm for the second slot closes the first file, keeps it, and opens a new
+ * one, so each class still becomes its own recording.
  */
 public class MainActivity extends Activity implements AutoRunner.Callback {
 
@@ -64,6 +68,9 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     private JSONArray desktopHosts = new JSONArray();
 
     private String lastLoadedHost = "";
+
+    /** Course whose room we are currently sitting in, if any. */
+    private String currentCourseId = "";
 
     @Override
     protected void onCreate(Bundle b) {
@@ -139,6 +146,32 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
             log.log("auto", "no projection consent at class time");
         }
 
+        // Two classes in a row for the same course, and we are still inside the
+        // room: walking back through the LMS would only lose audio, so the file
+        // is simply rolled over and the room is left untouched.
+        String url = web.getUrl() == null ? "" : web.getUrl();
+        boolean sameRoom = CaptureService.isRecording()
+                && id != null && id.equals(currentCourseId)
+                && url.contains(cfg.str("urls.adobeHost", "vc3.cfu.ac.ir"));
+
+        if (sameRoom) {
+            log.log("auto", "next slot of the same course, rolling the file over");
+            startService(new Intent(this, CaptureService.class)
+                    .setAction(CaptureService.ACTION_ROLL)
+                    .putExtra(CaptureService.EXTRA_LABEL, title)
+                    .putExtra(CaptureService.EXTRA_END_MILLIS, end));
+            return;
+        }
+
+        // A different course, or we are no longer in a room: close the previous
+        // file so it is not merged into the next class, then navigate again.
+        if (CaptureService.isRecording()) {
+            log.log("auto", "closing the previous recording before the new class");
+            startService(new Intent(this, CaptureService.class)
+                    .setAction(CaptureService.ACTION_STOP));
+        }
+
+        currentCourseId = id == null ? "" : id;
         runner.cancel();
         runner = new AutoRunner(web, cfg, log, this);
         runner.start(id, title, end, false);
@@ -397,6 +430,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         if (!scheduled) {
             setStatus("الآن کلاسی در برنامه نیست — اولین درس امتحان می‌شود");
         }
+        currentCourseId = (String) slot[0];
         runner.cancel();
         runner = new AutoRunner(web, cfg, log, this);
         runner.start((String) slot[0], (String) slot[1], (Long) slot[2], archiveMode);
@@ -512,6 +546,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 + (CaptureService.hasProjection() ? "اجازهٔ ضبط فعال" : "اجازهٔ ضبط ندارد")
                 + "\nضبط در جریان: " + (CaptureService.isRecording() ? "بله" : "خیر")
                 + "\nاجرای خودکار: " + (runner.isRunning() ? "در جریان" : "متوقف")
+                + "\nدرس جاری: " + (currentCourseId.isEmpty() ? "—" : currentCourseId)
                 + "\n\nUser-Agent جاری:\n" + web.getSettings().getUserAgentString();
         new AlertDialog.Builder(this)
                 .setTitle("تشخیص محیط")
