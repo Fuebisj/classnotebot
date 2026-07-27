@@ -38,12 +38,20 @@ import java.util.Locale;
  * until the first real sound is heard, so an empty waiting room never ends the
  * recording early. If no sound ever arrives within waitForHostMinutes the
  * recording stops and the useless file is deleted instead of being published.
+ *
+ * Because recording always starts on its own, the decision to keep it is made
+ * afterwards. Three commands cover that:
+ *   ACTION_STOP          stop and keep the file
+ *   ACTION_STOP_DISCARD  stop and throw the file away (I attended after all)
+ *   ACTION_RESTART       throw away what exists and record from this moment on
  */
 public class CaptureService extends Service {
 
     public static final String ACTION_INIT = "init";
     public static final String ACTION_START = "start";
     public static final String ACTION_STOP = "stop";
+    public static final String ACTION_STOP_DISCARD = "stopDiscard";
+    public static final String ACTION_RESTART = "restart";
 
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_RESULT_DATA = "resultData";
@@ -69,6 +77,10 @@ public class CaptureService extends Service {
     private volatile long endAtMs = 0;
     private volatile long firstLoudMs = 0;
     private volatile boolean autoStopping = false;
+
+    private volatile boolean discardOnFinish = false;
+    private volatile boolean restartAfterFinish = false;
+    private volatile String lastLabel = "کلاس";
 
     public interface StatusListener {
         void onStatus(String text);
@@ -118,12 +130,43 @@ public class CaptureService extends Service {
                         intent.getLongExtra(EXTRA_END_MILLIS, 0L));
             } else if (ACTION_STOP.equals(action)) {
                 stopRecording();
+            } else if (ACTION_STOP_DISCARD.equals(action)) {
+                if (isRecording()) {
+                    discardOnFinish = true;
+                    log.log("recorder", "user asked to discard the current recording");
+                    stopRecording();
+                } else {
+                    push("ضبطی در جریان نیست");
+                }
+            } else if (ACTION_RESTART.equals(action)) {
+                restartFresh(intent.getStringExtra(EXTRA_LABEL),
+                        intent.getLongExtra(EXTRA_END_MILLIS, 0L));
             }
         } catch (Throwable t) {
             log.log("service", "onStartCommand failed: " + action, t);
             push("خطا: " + t.getMessage());
         }
         return START_STICKY;
+    }
+
+    /**
+     * Drops whatever has been recorded so far and starts a brand new file from
+     * this moment. Used when the class turns out to be worth keeping only from
+     * here on.
+     */
+    private void restartFresh(String label, long endMillis) throws Exception {
+        if (label != null && !label.isEmpty()) lastLabel = label;
+        if (endMillis > 0) endAtMs = endMillis;
+
+        if (isRecording()) {
+            discardOnFinish = true;
+            restartAfterFinish = true;
+            log.log("recorder", "restarting: old part dropped, new file from now");
+            push("بخش قبلی حذف شد — ضبط تازه از این لحظه");
+            stopRecording();
+        } else {
+            startRecording(lastLabel, endAtMs);
+        }
     }
 
     private void initProjection(int resultCode, Intent data) {
@@ -163,7 +206,8 @@ public class CaptureService extends Service {
 
         acquireWakeLock();
 
-        String safeLabel = TextNormalizer.slug(label == null ? "تست" : label);
+        if (label != null && !label.isEmpty()) lastLabel = label;
+        String safeLabel = TextNormalizer.slug(lastLabel);
         String stamp = new SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(new Date());
         File dir = new File(getExternalFilesDir(Environment.DIRECTORY_MUSIC), "ClassNoteBot");
         if (!dir.exists()) dir.mkdirs();
@@ -188,6 +232,7 @@ public class CaptureService extends Service {
         endAtMs = endMillis;
         firstLoudMs = 0;
         autoStopping = false;
+        discardOnFinish = false;
 
         recorder = new AacRecorder(projection, out, sampleRate, channels, bitrate, ownUid,
                 new AacRecorder.Listener() {
@@ -252,20 +297,38 @@ public class CaptureService extends Service {
                     public void onFinished(File file, long durationMs) {
                         releaseWakeLock();
                         long kb = file.exists() ? file.length() / 1024 : 0;
+                        boolean askedToDrop = discardOnFinish;
+                        boolean neverHeardAudio = firstLoudMs == 0;
+                        discardOnFinish = false;
+
                         log.log("recorder", "finished " + file.getName()
                                 + " duration=" + durationMs + "ms size=" + kb + "KB"
-                                + " hadAudio=" + (firstLoudMs != 0));
+                                + " hadAudio=" + (!neverHeardAudio)
+                                + " dropRequested=" + askedToDrop);
 
-                        if (firstLoudMs == 0 && discardIfNoAudio) {
+                        if (askedToDrop || (neverHeardAudio && discardIfNoAudio)) {
                             boolean deleted = file.delete();
-                            log.log("recorder", "no audio at all; deleted=" + deleted);
-                            push("هیچ صدایی شنیده نشد — فایل خالی نگه داشته نشد");
-                            return;
+                            log.log("recorder", "dropped file, deleted=" + deleted);
+                            push(askedToDrop
+                                    ? "ضبط حذف شد (" + kb + " KB نگه داشته نشد)"
+                                    : "هیچ صدایی شنیده نشد — فایل خالی نگه داشته نشد");
+                        } else {
+                            Uri published = publishToMusic(file);
+                            push("ذخیره شد: " + file.getName() + "  (" + kb + " KB)"
+                                    + (published != null ? "  → Music/ClassNoteBot" : ""));
                         }
 
-                        Uri published = publishToMusic(file);
-                        push("ذخیره شد: " + file.getName() + "  (" + kb + " KB)"
-                                + (published != null ? "  → Music/ClassNoteBot" : ""));
+                        if (restartAfterFinish) {
+                            restartAfterFinish = false;
+                            main.post(() -> {
+                                try {
+                                    startRecording(lastLabel, endAtMs);
+                                } catch (Throwable t) {
+                                    log.log("recorder", "restart failed", t);
+                                    push("شروع مجدد ضبط ناموفق بود: " + t.getMessage());
+                                }
+                            });
+                        }
                     }
                 });
 
