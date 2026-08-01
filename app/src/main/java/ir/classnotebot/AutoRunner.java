@@ -7,14 +7,17 @@ import android.webkit.WebView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 /**
  * Walks the LMS with no human help:
  *
  *   courses page -> course -> کلاس مجازی -> ورود به کلاس
  *                -> [live] sit in the room until the professor starts it
- *                -> [archive] come back, then the play icon of one
- *                   جلسات برگزار شده row
- *                -> force media play -> tell the caller to start recording
+ *                -> [archive] come back, count the جلسات برگزار شده rows,
+ *                   open the requested one, press its play button
+ *                -> tell the caller to start recording
  *
  * Real-site facts that shaped this:
  *
@@ -28,9 +31,11 @@ import org.json.JSONObject;
  *     table only exists back on the course activity page. So in archive mode
  *     the runner remembers that page, clicks ورود به کلاس for the authorisation
  *     it buys, and then deliberately navigates back before touching the table.
- *     Without that return the archive button simply recorded the live class.
  *  4. The archive table's heading is not a link and its play control is an icon
  *     with no text, so archive rows are clicked by position (ArchiveJs).
+ *  5. An archive opens paused behind a Play Recording overlay. Recording that
+ *     moment produces a silent file, so the player is started and watched
+ *     before recording is asked for, and its length becomes the stop time.
  *
  * Every step retries, can be cancelled at any moment, and a failed step logs
  * the labels it actually saw so a wrong text can be fixed in config.json.
@@ -42,7 +47,12 @@ public class AutoRunner {
         void onLoadUrl(String url);
         void onReadyToRecord(String label, long endMillis);
         void onFailed(String reason);
+        /** How many rows the جلسات برگزار شده table turned out to have. */
+        void onArchiveRows(int count);
     }
+
+    /** Passed as the row number to mean "whatever config.json says". */
+    public static final int ROW_FROM_CONFIG = Integer.MIN_VALUE;
 
     private static final int MAX_TRIES = 12;
     private static final int ROW_TRIES = 6;
@@ -52,6 +62,13 @@ public class AutoRunner {
 
     /** Time given to the course page to come back before reading its table. */
     private static final long RETURN_DELAY = 8000;
+
+    /** How many times the archive player is looked at before giving up. */
+    private static final int PLAY_TRIES = 6;
+    private static final long PLAY_DELAY = 4000;
+
+    /** Extra time added to a session's own length before the recorder stops. */
+    private static final long PLAY_TAIL_MS = 120000;
 
     /**
      * Furniture that only exists inside a meeting that has actually started.
@@ -98,6 +115,11 @@ public class AutoRunner {
     /** The course activity page that carries the archive table. */
     private String activityUrl = "";
     private boolean returnedForArchive;
+    private boolean rowsReported;
+
+    /** 1-based archive row, -1 for the last one, ROW_FROM_CONFIG for config. */
+    private int archiveRow = ROW_FROM_CONFIG;
+    private int playTries;
 
     public AutoRunner(WebView web, AppConfig cfg, ErrorLog log, Callback cb) {
         this.web = web;
@@ -122,6 +144,15 @@ public class AutoRunner {
     }
 
     public void start(String courseId, String courseTitle, long endMillis, boolean archiveMode) {
+        start(courseId, courseTitle, endMillis, archiveMode, ROW_FROM_CONFIG);
+    }
+
+    /**
+     * @param rowIndex which archive row to open: 1-based, -1 for the last one,
+     *                 ROW_FROM_CONFIG to obey archive.rowIndex in config.json.
+     */
+    public void start(String courseId, String courseTitle, long endMillis,
+                      boolean archiveMode, int rowIndex) {
         cancel();
         this.archiveMode = archiveMode;
         this.endMillis = endMillis;
@@ -136,8 +167,12 @@ public class AutoRunner {
         this.lastReloadMs = 0;
         this.activityUrl = "";
         this.returnedForArchive = false;
+        this.rowsReported = false;
+        this.archiveRow = rowIndex;
+        this.playTries = 0;
 
-        log.log("auto", "start course=" + courseId + " archive=" + archiveMode);
+        log.log("auto", "start course=" + courseId + " archive=" + archiveMode
+                + " row=" + (rowIndex == ROW_FROM_CONFIG ? "config" : rowIndex));
         cb.onStatus("اجرای خودکار: باز کردن صفحهٔ درس‌ها");
         cb.onLoadUrl(cfg.str("urls.lms", "https://lms3.cfu.ac.ir/my/courses.php"));
         h.postDelayed(this::runStep, FIRST_LOAD_DELAY);
@@ -166,6 +201,8 @@ public class AutoRunner {
                     h.post(this::runStep);
                 } else if (!returnedForArchive) {
                     returnToActivityPage();
+                } else if (!rowsReported) {
+                    countArchiveRows();
                 } else if (rowClickFailed) {
                     // Last resort: a textual play link.
                     click(cfg.array("selectors.playTexts"), "پخش آرشیو", true);
@@ -177,6 +214,10 @@ public class AutoRunner {
                 // Live class: the room is open but the professor may not have
                 // pressed start yet.
                 waitForHost();
+                break;
+            case 6:
+                // Archive: the player is on screen but paused.
+                archivePlay();
                 break;
             default:
                 ready();
@@ -219,11 +260,34 @@ public class AutoRunner {
         h.postDelayed(this::runStep, RETURN_DELAY);
     }
 
+    /**
+     * Counts the archive rows before anything is clicked.
+     *
+     * Recording every past session one after another only works if somebody
+     * knows how many there are, and only the page knows that. The count is
+     * handed to the caller, which turns it into a queue.
+     */
+    private void countArchiveRows() {
+        cb.onStatus("اجرای آرشیو: خواندن فهرست جلسات برگزار شده");
+        web.evaluateJavascript(ArchiveJs.probeArchive(), raw -> {
+            if (cancelled) return;
+            rowsReported = true;
+            String r = raw == null ? "" : raw;
+            int count = intOf(r, "rowCount");
+            log.log("auto/archive", "table rows = " + count);
+            if (count > 0) cb.onArchiveRows(count);
+            h.postDelayed(this::runStep, RETRY_DELAY);
+        });
+    }
+
     /** Clicks the play icon of one archive row, chosen by position. */
     private void clickArchiveRow() {
-        int rowIndex = cfg.integer("archive.rowIndex", -1);
-        cb.onStatus("اجرای خودکار: باز کردن جلسهٔ آرشیوی‌شده… (تلاش "
-                + (tries + 1) + ")");
+        int rowIndex = (archiveRow == ROW_FROM_CONFIG)
+                ? cfg.integer("archive.rowIndex", -1)
+                : archiveRow;
+        cb.onStatus("اجرای خودکار: باز کردن جلسهٔ "
+                + (rowIndex < 0 ? "آخر" : ("شمارهٔ " + rowIndex))
+                + "… (تلاش " + (tries + 1) + ")");
 
         web.evaluateJavascript(ArchiveJs.clickArchiveRow(rowIndex), raw -> {
             if (cancelled) return;
@@ -234,6 +298,7 @@ public class AutoRunner {
             if (ok) {
                 step = 6;
                 tries = 0;
+                playTries = 0;
                 h.postDelayed(this::runStep, STEP_DELAY);
                 return;
             }
@@ -246,6 +311,59 @@ public class AutoRunner {
                 tries = 0;
                 log.log("auto/archive-row", "giving up on the table, trying play texts");
                 h.postDelayed(this::runStep, RETRY_DELAY);
+            }
+        });
+    }
+
+    /**
+     * Presses play on the archive player and waits until it is really running.
+     *
+     * The player opens paused behind a Play Recording overlay, so a recording
+     * started at that moment holds nothing but silence and is discarded. Play is
+     * only pressed on the first attempts and then the state is merely watched,
+     * because pressing the same control twice would pause the session again.
+     *
+     * When the player reports its length, that becomes the recording's end time,
+     * so the session closes itself and the next one can begin.
+     */
+    private void archivePlay() {
+        boolean pressNow = (playTries == 0 || playTries == 2);
+        cb.onStatus(playTries == 0
+                ? "آرشیو باز شد — زدن دکمهٔ پخش"
+                : ("در انتظار شروع پخش آرشیو… (" + (playTries + 1) + ")"));
+
+        web.evaluateJavascript(ArchivePlayJs.startPlayback(pressNow), raw -> {
+            if (cancelled) return;
+            String r = raw == null ? "" : raw;
+            log.log("auto/archive-play", "try " + (playTries + 1) + " -> " + r);
+
+            boolean playing = has(r, "playing", "true");
+            int cur = intOf(r, "cur");
+            int dur = intOf(r, "dur");
+
+            if (playing || cur > 0) {
+                if (dur > 0) {
+                    endMillis = System.currentTimeMillis() + dur * 1000L + PLAY_TAIL_MS;
+                    log.log("auto/archive-play", "session length " + dur + "s");
+                    cb.onStatus("پخش آرشیو شروع شد — طول جلسه "
+                            + (dur / 60) + " دقیقه");
+                }
+                step = 7;
+                h.post(this::ready);
+                return;
+            }
+
+            playTries++;
+            if (playTries < PLAY_TRIES) {
+                h.postDelayed(this::runStep, PLAY_DELAY);
+            } else {
+                // The player may be drawn on a canvas with no readable state.
+                // Recording a file that later gets discarded for silence is
+                // cheaper than skipping the session altogether.
+                log.log("auto/archive-play", "player state unreadable, recording anyway");
+                cb.onStatus("وضعیت پخش خوانده نشد — ضبط به هر حال شروع می‌شود");
+                step = 7;
+                h.post(this::ready);
             }
         });
     }
@@ -331,15 +449,15 @@ public class AutoRunner {
             if (inRoom || playing) {
                 log.log("auto/room", "class is live after " + mins + " min: " + r);
                 step = 6;
-                h.post(this::runStep);
+                h.post(this::ready);
                 return;
             }
 
             // No waiting screen and something readable on the page: also live.
             if (!waiting && !blank) {
                 log.log("auto/room", "no waiting screen after " + mins + " min: " + r);
-                step = 6;
-                h.post(this::runStep);
+                step = 7;
+                h.post(this::ready);
                 return;
             }
 
@@ -349,8 +467,8 @@ public class AutoRunner {
                 log.log("auto/room", "room unreadable for " + mins
                         + " min, recording anyway: " + r);
                 cb.onStatus("وضعیت اتاق خوانده نشد — برای احتیاط ضبط شروع می‌شود");
-                step = 6;
-                h.post(this::runStep);
+                step = 7;
+                h.post(this::ready);
                 return;
             }
 
@@ -388,6 +506,22 @@ public class AutoRunner {
     private static boolean has(String json, String key, String value) {
         return json.contains("\"" + key + "\":" + value)
                 || json.contains(key + "\\\":" + value);
+    }
+
+    /**
+     * Reads a whole number out of a JSON result.
+     *
+     * evaluateJavascript hands the string back either plain or with every quote
+     * escaped, so the pattern tolerates both spellings.
+     */
+    private static int intOf(String json, String key) {
+        try {
+            Matcher m = Pattern.compile("\\\\?\"" + key + "\\\\?\"\\s*:\\s*(-?\\d+)")
+                    .matcher(json);
+            if (m.find()) return Integer.parseInt(m.group(1));
+        } catch (Throwable ignored) {
+        }
+        return -1;
     }
 
     // ------------------------------------------------------------------
@@ -436,7 +570,9 @@ public class AutoRunner {
         h.postDelayed(() -> {
             if (cancelled) return;
             done = true;
-            cb.onStatus("کلاس در جریان است — شروع ضبط");
+            cb.onStatus(archiveMode
+                    ? "پخش آرشیو در جریان است — شروع ضبط"
+                    : "کلاس در جریان است — شروع ضبط");
             cb.onReadyToRecord(label, endMillis);
         }, 4000);
     }
