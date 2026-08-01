@@ -10,9 +10,12 @@ android {
         applicationId "ir.classnotebot"
         // AudioPlaybackCapture requires Android 10 (API 29). Do NOT lower this.
         minSdk 29
+        // Keep targetSdk at 33 on purpose: Android 14 (API 34) forces a new
+        // MediaProjection consent for every capture session, which would break
+        // unattended recording. Do NOT raise this without redesigning capture.
         targetSdk 33
-        versionCode 1
-        versionName "1.0-test"
+        versionCode 2
+        versionName "1.1-schedule"
     }
 
     buildTypes {
