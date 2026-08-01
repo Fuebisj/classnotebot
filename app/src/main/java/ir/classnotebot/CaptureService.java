@@ -262,8 +262,11 @@ public class CaptureService extends Service {
                         long silentMs = now - lastLoudMs;
 
                         if (firstLoudMs == 0) {
+                            // Says nothing about a professor on purpose: the very
+                            // same line is shown while an archived session is
+                            // being recorded, where nobody is being waited for.
                             push(String.format(Locale.US,
-                                    "در انتظار استاد %02d:%02d | RMS %.0f | %d KB",
+                                    "در انتظار صدا %02d:%02d | RMS %.0f | %d KB",
                                     sec / 60, sec % 60, rms, bytes / 1024));
                         } else {
                             push(String.format(Locale.US,
@@ -280,7 +283,7 @@ public class CaptureService extends Service {
                             why = "سقف مدت ضبط";
                         } else if (firstLoudMs == 0 && elapsedMs >= waitHostMs) {
                             // Waited the whole grace window and the room stayed empty.
-                            why = "استاد در کلاس حاضر نشد";
+                            why = "هیچ صدایی شنیده نشد";
                         } else if (firstLoudMs > 0
                                 && elapsedMs >= silAfterMs && silentMs >= silStopMs) {
                             why = "سکوت طولانی";
@@ -331,7 +334,7 @@ public class CaptureService extends Service {
                                 boolean removed = file.delete();
                                 log.log("recorder", "published and removed local copy=" + removed);
                                 push("ذخیره شد: " + file.getName() + "  (" + kb + " KB)"
-                                        + "  → " + cfg.str("recording.outputFolder",
+                                        + "  ← " + cfg.str("recording.outputFolder",
                                         "Music/ClassNoteBot"));
                             } else {
                                 log.log("recorder", "publish failed, keeping the local copy");
