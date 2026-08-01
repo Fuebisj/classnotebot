@@ -11,6 +11,8 @@ import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.util.Log;
 import android.view.WindowManager;
@@ -33,6 +35,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.File;
 
@@ -48,6 +51,14 @@ import java.io.File;
  * Nothing on screen may ever block the run, so the page's own JavaScript
  * dialogs are answered here. Adobe Connect raises "Confirm Navigation" when a
  * room is left, and an unanswered prompt would freeze an unattended recording.
+ *
+ * Live and archived classes are two different jobs, and only the live one has a
+ * timetable. A past session has to be chosen, there are usually several of
+ * them, and catching up on a whole course means recording each one in turn. So
+ * the archive button asks which course and which sessions, and then works
+ * through the جلسات برگزار شده table row by row, producing one file per
+ * session. The next row is only opened once the previous recording has closed,
+ * because a single WebView cannot play two sessions at once.
  *
  * Recording always starts by itself, so the decision to keep it is made later:
  *   توقف و ذخیره        stop and keep the file
@@ -79,6 +90,12 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     /** Never retry a sign in faster than this. */
     private static final long LOGIN_COOLDOWN_MS = 20000;
 
+    /** How often the batch asks whether the current session has finished. */
+    private static final long BATCH_POLL_MS = 15000;
+
+    /** Grace period before the batch starts watching a fresh recording. */
+    private static final long BATCH_FIRST_POLL_MS = 45000;
+
     /** Collects the course titles the LMS page actually shows. */
     private static final String JS_COURSE_TITLES =
             "(function(){try{var out=[],seen={};"
@@ -109,6 +126,18 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     private int loginTries = 0;
     private long lastLoginAt = 0L;
     private boolean savePromptOpen = false;
+
+    // Archive batch state.
+    private final Handler batch = new Handler(Looper.getMainLooper());
+    private boolean batchRunning;
+    /** True when every remaining row should be recorded, not just one. */
+    private boolean batchAll;
+    private String batchCourseId = "";
+    private String batchCourseTitle = "";
+    /** 1-based row being recorded, or -1 for the last row in the table. */
+    private int batchRow;
+    /** Rows the page reported, 0 until the table has been read once. */
+    private int batchRowCount;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -180,6 +209,12 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
         log.log("auto", "autorun requested for " + id);
 
+        // A real class always wins over catching up on old sessions.
+        if (batchRunning) {
+            log.log("archive", "batch abandoned, a scheduled class is starting");
+            stopBatch(false);
+        }
+
         // A fresh class deserves a fresh budget of sign in attempts.
         loginTries = 0;
 
@@ -225,7 +260,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
     @Override
     public void onStatus(String text) {
-        setStatus(text);
+        setStatus(batchRunning ? (batchPrefix() + text) : text);
     }
 
     @Override
@@ -240,12 +275,202 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 .putExtra(CaptureService.EXTRA_LABEL, label)
                 .putExtra(CaptureService.EXTRA_END_MILLIS, endMillis);
         startService(i);
+        if (batchRunning) watchBatchRecording();
     }
 
     @Override
     public void onFailed(String reason) {
         setStatus("اجرای خودکار متوقف شد — " + reason);
         log.log("auto", "failed: " + reason);
+        // One unreachable session must not end the whole catch-up run.
+        if (batchRunning) {
+            log.log("archive", "skipping row " + batchRow + ": " + reason);
+            batch.postDelayed(this::advanceBatch, 4000);
+        }
+    }
+
+    /**
+     * The page has told us how many past sessions exist.
+     *
+     * Only the site knows that number, so the queue is sized here rather than
+     * guessed. A row asked for beyond the end of the table is clamped, which is
+     * what happens when a course has fewer sessions than expected.
+     */
+    @Override
+    public void onArchiveRows(int count) {
+        if (count <= 0) return;
+        batchRowCount = count;
+        log.log("archive", "the table holds " + count + " sessions");
+        if (batchRunning && batchAll) {
+            setStatus("آرشیو " + batchCourseTitle + ": " + count
+                    + " جلسه پیدا شد — از جلسهٔ " + batchRow + " شروع می‌شود");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Archive batch
+    // ------------------------------------------------------------------
+
+    private String batchPrefix() {
+        String which = batchRow < 0 ? "آخر" : String.valueOf(batchRow);
+        return "[جلسه " + which
+                + (batchRowCount > 0 && batchRow > 0 ? ("/" + batchRowCount) : "")
+                + "] ";
+    }
+
+    /** Which course do the past sessions belong to? */
+    private void archiveDialog() {
+        final JSONArray courses = cfg.array("courses");
+        if (courses.length() == 0) {
+            setStatus("هیچ درسی تعریف نشده — دکمهٔ ویرایش درس‌ها را بزنید");
+            return;
+        }
+        final String[] ids = new String[courses.length()];
+        final String[] titles = new String[courses.length()];
+        for (int i = 0; i < courses.length(); i++) {
+            JSONObject c = courses.optJSONObject(i);
+            ids[i] = c == null ? "" : c.optString("id");
+            titles[i] = c == null ? "?" : c.optString("title");
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("آرشیو کدام درس؟")
+                .setItems(titles, (d, which) -> archiveScopeDialog(ids[which], titles[which]))
+                .setNegativeButton("بی‌خیال", null)
+                .show();
+    }
+
+    /** All of them, only the newest, or one particular row? */
+    private void archiveScopeDialog(final String id, final String title) {
+        final String[] scopes = {
+                "همهٔ جلسات — یکی یکی از اول",
+                "فقط آخرین جلسه",
+                "انتخاب شمارهٔ جلسه"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(scopes, (d, w) -> {
+                    if (w == 0) startBatch(id, title, true, 1);
+                    else if (w == 1) startBatch(id, title, false, -1);
+                    else askRowNumber(id, title);
+                })
+                .setNegativeButton("بی‌خیال", null)
+                .show();
+    }
+
+    private void askRowNumber(final String id, final String title) {
+        final EditText box = new EditText(this);
+        box.setInputType(InputType.TYPE_CLASS_NUMBER);
+        box.setHint("شمارهٔ ردیف در جدول جلسات برگزار شده");
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage("ردیف ۱ بالاترین جلسهٔ جدول است. اگر جدول را ندیده‌اید، "
+                        + "دکمهٔ «اجرای آرشیو» را نگه دارید تا فهرست ردیف‌ها نشان داده شود.")
+                .setView(box)
+                .setPositiveButton("شروع", (d, w) -> {
+                    int n;
+                    try {
+                        n = Integer.parseInt(box.getText().toString().trim());
+                    } catch (Throwable t) {
+                        n = 1;
+                    }
+                    startBatch(id, title, false, Math.max(n, 1));
+                })
+                .setNegativeButton("بی‌خیال", null)
+                .show();
+    }
+
+    private void startBatch(String id, String title, boolean all, int row) {
+        stopBatch(false);
+        batchRunning = true;
+        batchAll = all;
+        batchCourseId = id == null ? "" : id;
+        batchCourseTitle = title == null ? "کلاس" : title;
+        batchRow = row;
+        batchRowCount = 0;
+        loginTries = 0;
+        currentCourseId = batchCourseId;
+        log.log("archive", "batch start course=" + batchCourseId
+                + " all=" + all + " row=" + row);
+        runBatchRow();
+    }
+
+    private void runBatchRow() {
+        if (!batchRunning) return;
+        batch.removeCallbacksAndMessages(null);
+        // The file name has to say which session it is, otherwise a course with
+        // ten past sessions turns into ten files nobody can tell apart.
+        String label = batchCourseTitle + "-جلسه" + (batchRow < 0 ? "آخر" : batchRow);
+        runner.cancel();
+        runner = new AutoRunner(web, cfg, log, this);
+        runner.start(batchCourseId, label, 0L, true, batchRow);
+    }
+
+    /**
+     * Waits for the running session to close before opening the next one.
+     *
+     * The recorder stops itself: either the length read off the player has been
+     * reached, or the silence rule fires. Watching that instead of guessing a
+     * duration is what keeps one file per session.
+     */
+    private void watchBatchRecording() {
+        batch.removeCallbacksAndMessages(null);
+        batch.postDelayed(new Runnable() {
+            private int idle = 0;
+
+            @Override
+            public void run() {
+                if (!batchRunning) return;
+                if (CaptureService.isRecording()) {
+                    idle = 0;
+                    batch.postDelayed(this, BATCH_POLL_MS);
+                    return;
+                }
+                // Two quiet checks in a row, so a momentary gap between
+                // stopping and starting is not read as the end of a session.
+                idle++;
+                if (idle < 2) {
+                    batch.postDelayed(this, BATCH_POLL_MS);
+                    return;
+                }
+                advanceBatch();
+            }
+        }, BATCH_FIRST_POLL_MS);
+    }
+
+    private void advanceBatch() {
+        if (!batchRunning) return;
+        batch.removeCallbacksAndMessages(null);
+
+        if (CaptureService.isRecording()) {
+            startService(new Intent(this, CaptureService.class)
+                    .setAction(CaptureService.ACTION_STOP));
+        }
+
+        boolean more = batchAll && batchRow > 0
+                && (batchRowCount == 0 || batchRow < batchRowCount);
+        if (!more) {
+            log.log("archive", "batch finished after row " + batchRow);
+            batchRunning = false;
+            setStatus("ضبط جلسات آرشیو تمام شد — " + batchCourseTitle);
+            return;
+        }
+
+        batchRow++;
+        log.log("archive", "moving on to row " + batchRow);
+        setStatus("جلسهٔ بعدی آرشیو: " + batchRow
+                + (batchRowCount > 0 ? (" از " + batchRowCount) : ""));
+        runBatchRow();
+    }
+
+    /** Ends the catch-up run. Any file being written is closed and kept. */
+    private void stopBatch(boolean announce) {
+        boolean was = batchRunning;
+        batchRunning = false;
+        batch.removeCallbacksAndMessages(null);
+        if (was && announce) {
+            log.log("archive", "batch cancelled by user at row " + batchRow);
+            setStatus("ضبط پشت‌سرهم جلسات آرشیو لغو شد");
+        }
     }
 
     // ------------------------------------------------------------------
@@ -542,11 +767,15 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 startActivityForResult(new Intent(this, ScheduleEditorActivity.class), REQ_EDIT));
 
         btnAutoNow.setOnClickListener(v -> startAuto(false));
-        btnAutoArchive.setOnClickListener(v -> startAuto(true));
+
+        // Past sessions are chosen, never guessed: which course, and which of
+        // its recordings.
+        btnAutoArchive.setOnClickListener(v -> archiveDialog());
 
         // Panic button: stop the navigation, leave any recording alone.
         btnCancelAuto.setOnClickListener(v -> {
-            boolean was = runner.isRunning();
+            boolean was = runner.isRunning() || batchRunning;
+            stopBatch(false);
             runner.cancel();
             setStatus(was
                     ? "اجرای خودکار متوقف شد — ضبط دست نخورد"
@@ -600,6 +829,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 .show());
 
         btnStop.setOnClickListener(v -> {
+            stopBatch(true);
             runner.cancel();
             startService(new Intent(this, CaptureService.class)
                     .setAction(CaptureService.ACTION_STOP));
@@ -610,6 +840,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 .setTitle("توقف بدون ذخیره")
                 .setMessage("ضبط جاری متوقف و فایل آن حذف می‌شود. این کار قابل بازگرداندن نیست.")
                 .setPositiveButton("حذف کن", (d, w) -> {
+                    stopBatch(true);
                     runner.cancel();
                     startService(new Intent(this, CaptureService.class)
                             .setAction(CaptureService.ACTION_STOP_DISCARD));
@@ -655,6 +886,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         if (!scheduled) {
             setStatus("الآن کلاسی در برنامه نیست — اولین درس امتحان می‌شود");
         }
+        stopBatch(false);
         loginTries = 0;
         currentCourseId = (String) slot[0];
         runner.cancel();
@@ -726,6 +958,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
             uaMobile = cfg.str("userAgent", uaMobile);
             uaDesktop = cfg.str("desktopUserAgent", uaDesktop);
             desktopHosts = cfg.array("desktopUaHosts");
+            stopBatch(false);
             runner.cancel();
             runner = new AutoRunner(web, cfg, log, this);
             if (res == RESULT_OK) setStatus("برنامهٔ درس‌ها به‌روز شد و زنگ‌ها دوباره چیده شد");
@@ -818,7 +1051,8 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         web.evaluateJavascript(ArchiveJs.probeArchive(), raw -> {
             String r = unwrap(raw);
             log.log("probe/archive", r);
-            showCopyable("جدول جلسات برگزار شده", r);
+            showCopyable("جدول جلسات برگزار شده",
+                    "URL:\n" + (web.getUrl() == null ? "—" : web.getUrl()) + "\n\n" + r);
         });
     }
 
@@ -828,6 +1062,11 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 + (CaptureService.hasProjection() ? "اجازهٔ ضبط فعال" : "اجازهٔ ضبط ندارد")
                 + "\nضبط در جریان: " + (CaptureService.isRecording() ? "بله" : "خیر")
                 + "\nاجرای خودکار: " + (runner.isRunning() ? "در جریان" : "متوقف")
+                + "\nضبط پشت‌سرهم آرشیو: "
+                + (batchRunning
+                    ? (batchCourseTitle + " — جلسهٔ " + batchRow
+                        + (batchRowCount > 0 ? (" از " + batchRowCount) : ""))
+                    : "خیر")
                 + "\nدرس جاری: " + (currentCourseId.isEmpty() ? "—" : currentCourseId)
                 + "\nتعداد درس‌ها: " + cfg.array("courses").length()
                 + "\nرمز ذخیره‌شده: "
