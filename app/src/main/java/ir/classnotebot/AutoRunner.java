@@ -3,6 +3,7 @@ package ir.classnotebot;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.webkit.WebView;
 
@@ -38,9 +39,11 @@ import java.util.regex.Pattern;
  *  5. An archive opens paused behind a Play Recording overlay. Recording that
  *     moment produces a silent file, so the player is started and watched
  *     before recording is asked for, and its length becomes the stop time.
- *  6. That overlay ignores scripted clicks and it ignores the keyboard. Only a
- *     real press on it starts the session, so when the script fails the runner
- *     sends the WebView an actual touch event, the same thing a finger produces.
+ *  6. That overlay ignores scripted clicks and it ignores the keyboard: the
+ *     grey triangle in the middle of the player has to be physically pressed.
+ *     So the runner sends the WebView genuine touch events, aimed at where the
+ *     script reports the button to be, and keeps trying other spots when the
+ *     player still does not move.
  *
  * Every step retries, can be cancelled at any moment, and a failed step logs
  * the labels it actually saw so a wrong text can be fixed in config.json.
@@ -69,15 +72,23 @@ public class AutoRunner {
     private static final long RETURN_DELAY = 8000;
 
     /** How many times the archive player is looked at before giving up. */
-    private static final int PLAY_TRIES = 6;
+    private static final int PLAY_TRIES = 8;
     private static final long PLAY_DELAY = 4000;
 
     /** Extra time added to a session's own length before the recorder stops. */
     private static final long PLAY_TAIL_MS = 120000;
 
-    /** Where the big round play button of the archive player sits. */
-    private static final float TAP_X_FRACTION = 0.5f;
-    private static final float TAP_Y_FRACTION = 0.45f;
+    /**
+     * Where to press when the script cannot say where the button is. The player
+     * fills the page and its round play button sits in the middle, a little
+     * above centre once the control bar is taken into account.
+     */
+    private static final float[][] BLIND_SPOTS = {
+            {0.50f, 0.45f},
+            {0.50f, 0.50f},
+            {0.50f, 0.40f},
+            {0.50f, 0.55f}
+    };
 
     /**
      * Furniture that only exists inside a meeting that has actually started.
@@ -330,22 +341,24 @@ public class AutoRunner {
     /**
      * Presses play on the archive player and waits until it is really running.
      *
-     * The overlay refuses scripted clicks and there is no keyboard shortcut for
-     * it, so the attempts alternate: first the script tries, then a real touch
-     * event is sent to the WebView at the spot where the round play button
-     * sits, which is what a finger would do.
+     * The grey triangle under "Play Recording" is the only way to start the
+     * session: the overlay refuses scripted events and the player has no
+     * keyboard shortcut. So the script gets one polite attempt, and after that
+     * every remaining attempt is a real touch delivered to the WebView, aimed
+     * first at the spot the script reports the button to be and then at a few
+     * sensible places in case it could not see it at all.
      *
-     * Pressing play twice pauses the session again, so a press only happens on
-     * some attempts, and when the player's state cannot be read at all only a
-     * single touch is ever sent before recording starts regardless. A silent
-     * file is discarded by itself, but a session paused by an extra press would
-     * be lost for good.
+     * Pressing play a second time after it started would pause the session, so
+     * touching stops the moment the player reports it is running.
      *
      * When the player reports its length, that becomes the recording's end time,
      * so the session closes itself and the next one can begin.
      */
     private void archivePlay() {
-        boolean pressNow = (playTries == 0 || playTries == 2);
+        // Only the very first attempt bothers with scripted events. They have
+        // never once worked on this player, and a scripted click that did land
+        // after a successful touch would pause the session again.
+        boolean pressNow = (playTries == 0);
         cb.onStatus(playTries == 0
                 ? "آرشیو باز شد — زدن دکمهٔ پخش"
                 : ("در انتظار شروع پخش آرشیو… (" + (playTries + 1) + ")"));
@@ -358,7 +371,6 @@ public class AutoRunner {
             boolean playing = has(r, "playing", "true");
             int cur = intOf(r, "cur");
             int dur = intOf(r, "dur");
-            int media = intOf(r, "media");
 
             if (playing || cur > 0) {
                 if (dur > 0) {
@@ -374,28 +386,15 @@ public class AutoRunner {
 
             playTries++;
 
-            // Nothing on the page can be read, so watching it further tells us
-            // nothing. One real touch, and then record and let the silence
-            // check decide.
-            if (media <= 0 && playTries >= 2) {
-                log.log("auto/archive-play",
-                        "player state unreadable after a real touch, recording anyway");
-                cb.onStatus("وضعیت پخش خوانده نشد — ضبط به هر حال شروع می‌شود");
-                step = 7;
-                h.post(this::ready);
-                return;
-            }
-
             if (playTries < PLAY_TRIES) {
-                // The script had its turn and the overlay is still there, so
-                // press it for real.
-                if (playTries == 1 || playTries == 3) {
-                    cb.onStatus("دکمهٔ پخش با لمس واقعی زده می‌شود…");
-                    tapPlayButton();
-                }
+                // The page cannot be talked into playing, so press it for real.
+                cb.onStatus("دکمهٔ پخش با لمس واقعی زده می‌شود… (" + playTries + ")");
+                tapPlayButton(intOf(r, "bx"), intOf(r, "by"),
+                        intOf(r, "pw"), intOf(r, "ph"));
                 h.postDelayed(this::runStep, PLAY_DELAY);
             } else {
-                // The player may be drawn on a canvas with no readable state.
+                // The player may be drawn on a canvas with no readable state,
+                // in which case it may well be playing while saying nothing.
                 // Recording a file that later gets discarded for silence is
                 // cheaper than skipping the session altogether.
                 log.log("auto/archive-play", "player state unreadable, recording anyway");
@@ -407,42 +406,82 @@ public class AutoRunner {
     }
 
     /**
-     * Taps the WebView itself where the play overlay is drawn.
+     * Presses the play button by handing the WebView a real touch.
      *
-     * A page can refuse a scripted click, and the overlay of this player does.
-     * A MotionEvent handed to the WebView is not scripted at all: it travels the
-     * same path as a finger on the screen, so it reaches the player even when it
-     * lives in a frame this code cannot enter or is painted on a canvas.
+     * A scripted event carries a flag saying it was made by a script, and this
+     * player ignores anything with that flag. A MotionEvent does not: it enters
+     * the same pipeline as a finger on the glass, so it reaches a control drawn
+     * on a canvas or living in a frame this code cannot read.
+     *
+     * Two details decide whether it works at all. The event must claim to come
+     * from a touchscreen, otherwise it can be discarded as coming from nowhere.
+     * And it must land on the button: the script reports the button's centre in
+     * page pixels, which is rescaled here onto the view. When the script saw
+     * nothing, successive attempts walk through a few likely spots instead of
+     * pressing the same wrong place again.
+     *
+     * @param bx button centre X in CSS pixels, or -1 when unknown
+     * @param by button centre Y in CSS pixels, or -1 when unknown
+     * @param pw page viewport width in CSS pixels
+     * @param ph page viewport height in CSS pixels
      */
-    private void tapPlayButton() {
+    private void tapPlayButton(int bx, int by, int pw, int ph) {
         try {
-            int w = web.getWidth();
-            int hgt = web.getHeight();
+            final int w = web.getWidth();
+            final int hgt = web.getHeight();
             if (w <= 0 || hgt <= 0) {
                 log.log("auto/tap", "WebView has no size yet, tap skipped");
                 return;
             }
-            final float x = w * TAP_X_FRACTION;
-            final float y = hgt * TAP_Y_FRACTION;
+
+            float x, y;
+            String aim;
+            if (bx >= 0 && by >= 0 && pw > 0 && ph > 0) {
+                // Page pixels and view pixels differ by the page scale, so the
+                // point is mapped proportionally instead of assuming they match.
+                x = (bx * (float) w) / pw;
+                y = (by * (float) hgt) / ph;
+                aim = "reported";
+            } else {
+                float[] spot = BLIND_SPOTS[taps % BLIND_SPOTS.length];
+                x = w * spot[0];
+                y = hgt * spot[1];
+                aim = "blind";
+            }
+
+            // A point outside the view would be thrown away silently.
+            if (x < 1) x = 1;
+            if (y < 1) y = 1;
+            if (x > w - 1) x = w - 1;
+            if (y > hgt - 1) y = hgt - 1;
+
+            final float fx = x;
+            final float fy = y;
             final long down = SystemClock.uptimeMillis();
 
-            MotionEvent e1 = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
+            MotionEvent e1 = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, fx, fy, 0);
+            e1.setSource(InputDevice.SOURCE_TOUCHSCREEN);
             web.dispatchTouchEvent(e1);
             e1.recycle();
 
+            // A press that is over instantly can be read as a stray tap, so the
+            // finger stays down about as long as a human one would.
             h.postDelayed(() -> {
                 try {
                     long up = SystemClock.uptimeMillis();
-                    MotionEvent e2 = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x, y, 0);
+                    MotionEvent e2 = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, fx, fy, 0);
+                    e2.setSource(InputDevice.SOURCE_TOUCHSCREEN);
                     web.dispatchTouchEvent(e2);
                     e2.recycle();
                 } catch (Throwable t) {
                     log.log("auto/tap", "release failed", t);
                 }
-            }, 90);
+            }, 120);
 
             taps++;
-            log.log("auto/tap", "real touch #" + taps + " at " + (int) x + "," + (int) y);
+            log.log("auto/tap", "real touch #" + taps + " (" + aim + ") at "
+                    + (int) fx + "," + (int) fy + " of " + w + "x" + hgt
+                    + "  page=" + bx + "," + by + " of " + pw + "x" + ph);
         } catch (Throwable t) {
             log.log("auto/tap", "touch failed", t);
         }
