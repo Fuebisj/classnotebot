@@ -3,6 +3,8 @@ package ir.classnotebot;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.projection.MediaProjectionManager;
@@ -14,6 +16,7 @@ import android.util.Log;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.JsResult;
 import android.webkit.PermissionRequest;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
@@ -41,6 +44,10 @@ import java.io.File;
  * Chrome's Desktop site fixes it, so this WebView switches to a desktop user
  * agent for the Adobe Connect host only, and keeps the mobile one everywhere
  * else because the LMS renders better that way.
+ *
+ * Nothing on screen may ever block the run, so the page's own JavaScript
+ * dialogs are answered here. Adobe Connect raises "Confirm Navigation" when a
+ * room is left, and an unanswered prompt would freeze an unattended recording.
  *
  * Recording always starts by itself, so the decision to keep it is made later:
  *   توقف و ذخیره        stop and keep the file
@@ -318,6 +325,30 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
             @Override
             public void onPermissionRequest(PermissionRequest request) {
                 runOnUiThread(() -> request.grant(request.getResources()));
+            }
+
+            // A page dialog left on screen stops the automation dead, and there
+            // is nobody there to tap it. Adobe Connect raises Confirm Navigation
+            // whenever a room is left, so every prompt is accepted here.
+            @Override
+            public boolean onJsAlert(WebView v, String url, String message, JsResult result) {
+                log.log("js/alert", message);
+                result.confirm();
+                return true;
+            }
+
+            @Override
+            public boolean onJsConfirm(WebView v, String url, String message, JsResult result) {
+                log.log("js/confirm", message);
+                result.confirm();
+                return true;
+            }
+
+            @Override
+            public boolean onJsBeforeUnload(WebView v, String url, String message, JsResult result) {
+                log.log("js/leave", "leaving the page");
+                result.confirm();
+                return true;
             }
 
             @Override
@@ -666,11 +697,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 message = "خواندن فهرست ناموفق بود:\n" + r;
             }
             log.log("courses", "scraped " + n + " titles");
-            new AlertDialog.Builder(this)
-                    .setTitle("نام درس‌ها از سایت")
-                    .setMessage(message)
-                    .setPositiveButton("باشد", null)
-                    .show();
+            showCopyable("نام درس‌ها از سایت", message);
         });
     }
 
@@ -680,11 +707,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
     private void requestProjection() {
         if (!Diagnostics.playbackCaptureSupported()) {
-            new AlertDialog.Builder(this)
-                    .setTitle("پشتیبانی نمی‌شود")
-                    .setMessage(Diagnostics.report(this))
-                    .setPositiveButton("باشد", null)
-                    .show();
+            showCopyable("پشتیبانی نمی‌شود", Diagnostics.report(this));
             return;
         }
         MediaProjectionManager mgr =
@@ -782,12 +805,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                     seen -> {
                         String s = unwrap(seen);
                         log.log("probe/labels", s);
-                        new AlertDialog.Builder(this)
-                                .setTitle("آنچه روی صفحه دیده می‌شود")
-                                .setMessage("UA:\n" + web.getSettings().getUserAgentString()
-                                        + "\n\nMEDIA:\n" + m + "\n\nLABELS:\n" + s)
-                                .setPositiveButton("باشد", null)
-                                .show();
+                        showCopyable("آنچه روی صفحه دیده می‌شود",
+                                "URL:\n" + (web.getUrl() == null ? "—" : web.getUrl())
+                                + "\n\nUA:\n" + web.getSettings().getUserAgentString()
+                                + "\n\nMEDIA:\n" + m + "\n\nLABELS:\n" + s);
                     });
         });
     }
@@ -797,11 +818,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         web.evaluateJavascript(ArchiveJs.probeArchive(), raw -> {
             String r = unwrap(raw);
             log.log("probe/archive", r);
-            new AlertDialog.Builder(this)
-                    .setTitle("جدول جلسات برگزار شده")
-                    .setMessage(r)
-                    .setPositiveButton("باشد", null)
-                    .show();
+            showCopyable("جدول جلسات برگزار شده", r);
         });
     }
 
@@ -817,12 +834,9 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 + (Credentials.has(this)
                     ? (Credentials.encrypted(this) ? "بله (رمزنگاری‌شده)" : "بله (بدون کلید امن)")
                     : "خیر")
+                + "\nآدرس صفحهٔ جاری:\n" + (web.getUrl() == null ? "—" : web.getUrl())
                 + "\n\nUser-Agent جاری:\n" + web.getSettings().getUserAgentString();
-        new AlertDialog.Builder(this)
-                .setTitle("تشخیص محیط")
-                .setMessage(Diagnostics.report(this) + extra)
-                .setPositiveButton("باشد", null)
-                .show();
+        showCopyable("تشخیص محیط", Diagnostics.report(this) + extra);
     }
 
     private void showFiles() {
@@ -840,10 +854,30 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         }
         sb.append("\nنسخهٔ قابل‌دسترس در Media Manager:\n")
           .append(cfg.str("recording.outputFolder", "Music/ClassNoteBot"));
+        showCopyable("فایل‌های ضبط‌شده", sb.toString());
+    }
+
+    /**
+     * Shows a report that can be taken out of the app.
+     *
+     * Reading a long diagnostic dump off a BlueStacks screen and retyping it is
+     * miserable, so every report offers a copy action instead.
+     */
+    private void showCopyable(String title, final String text) {
         new AlertDialog.Builder(this)
-                .setTitle("فایل‌های ضبط‌شده")
-                .setMessage(sb.toString())
+                .setTitle(title)
+                .setMessage(text)
                 .setPositiveButton("باشد", null)
+                .setNeutralButton("کپی", (d, w) -> {
+                    try {
+                        ClipboardManager cb =
+                                (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        cb.setPrimaryClip(ClipData.newPlainText("ClassNoteBot", text));
+                        Toast.makeText(this, "کپی شد", Toast.LENGTH_SHORT).show();
+                    } catch (Throwable t) {
+                        Toast.makeText(this, "کپی نشد: " + t, Toast.LENGTH_LONG).show();
+                    }
+                })
                 .show();
     }
 
@@ -869,11 +903,29 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
             tail.append("could not read log: ").append(t);
         }
 
-        Intent send = new Intent(Intent.ACTION_SEND);
-        send.setType("text/plain");
-        send.putExtra(Intent.EXTRA_SUBJECT, "ClassNoteBot log");
-        send.putExtra(Intent.EXTRA_TEXT, tail.toString());
-        startActivity(Intent.createChooser(send, "اشتراک گزارش"));
+        final String text = tail.toString();
+        new AlertDialog.Builder(this)
+                .setTitle("گزارش خطا")
+                .setMessage("۴۰۰ خط آخر آماده است.")
+                .setPositiveButton("اشتراک", (d, w) -> {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("text/plain");
+                    send.putExtra(Intent.EXTRA_SUBJECT, "ClassNoteBot log");
+                    send.putExtra(Intent.EXTRA_TEXT, text);
+                    startActivity(Intent.createChooser(send, "اشتراک گزارش"));
+                })
+                .setNeutralButton("کپی", (d, w) -> {
+                    try {
+                        ClipboardManager cb =
+                                (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        cb.setPrimaryClip(ClipData.newPlainText("ClassNoteBot log", text));
+                        Toast.makeText(this, "کپی شد", Toast.LENGTH_SHORT).show();
+                    } catch (Throwable t) {
+                        Toast.makeText(this, "کپی نشد: " + t, Toast.LENGTH_LONG).show();
+                    }
+                })
+                .setNegativeButton("بی‌خیال", null)
+                .show();
     }
 
     // ------------------------------------------------------------------
