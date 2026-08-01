@@ -67,6 +67,7 @@ public class CaptureService extends Service {
     private static CaptureService instance;
 
     private MediaProjection projection;
+    private MediaProjection.Callback projectionCallback;
     private AacRecorder recorder;
     private PowerManager.WakeLock wakeLock;
     private AppConfig cfg;
@@ -179,26 +180,71 @@ public class CaptureService extends Service {
         }
     }
 
+    /**
+     * Takes a fresh screen capture consent into use.
+     *
+     * Android allows exactly one projection per app, so asking a second time
+     * silently revokes the first one. A stray tap on the grant button used to be
+     * fatal because of that: the old session's callback arrived after the new
+     * session had already been stored, cleared the field and stopped the
+     * recorder, and every later grant died the same way. Two rules prevent it:
+     * a repeated consent during a recording is refused outright, and a callback
+     * only acts when it still belongs to the current projection.
+     */
     private void initProjection(int resultCode, Intent data) {
+        if (projection != null && isRecording()) {
+            // Almost always a mis-tap. Taking the new token would kill the very
+            // recording that is running, which is the opposite of what anyone
+            // pressing that button wants.
+            log.log("projection", "consent granted again while recording, keeping the live session");
+            push("ضبط در جریان است — اجازهٔ قبلی همچنان معتبر است");
+            return;
+        }
+
+        if (projection != null) {
+            // Replacing an idle session: silence the old callback before it can
+            // fire against the new projection.
+            try {
+                if (projectionCallback != null) projection.unregisterCallback(projectionCallback);
+            } catch (Throwable ignored) {
+            }
+            try {
+                projection.stop();
+            } catch (Throwable ignored) {
+            }
+            projection = null;
+            projectionCallback = null;
+            log.log("projection", "previous projection released before the new one");
+        }
+
         MediaProjectionManager mgr =
                 (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-        projection = mgr.getMediaProjection(resultCode, data);
-        if (projection == null) {
+        final MediaProjection p = mgr.getMediaProjection(resultCode, data);
+        if (p == null) {
             push("اجازهٔ ضبط گرفته نشد");
             log.log("projection", "getMediaProjection returned null");
             return;
         }
 
+        projection = p;
+
         // Required on Android 14+, harmless before that.
-        projection.registerCallback(new MediaProjection.Callback() {
+        projectionCallback = new MediaProjection.Callback() {
             @Override
             public void onStop() {
+                if (projection != p) {
+                    // Belongs to a session that has already been replaced.
+                    log.log("projection", "an old projection reported its stop, ignored");
+                    return;
+                }
                 log.log("projection", "MediaProjection stopped by system");
                 projection = null;
+                projectionCallback = null;
                 stopRecording();
                 push("برای ادامهٔ ضبط خودکار، اجازهٔ ضبط صدا را دوباره تأیید کنید.");
             }
-        }, main);
+        };
+        p.registerCallback(projectionCallback, main);
 
         log.log("projection", "MediaProjection acquired");
         push("اجازهٔ ضبط فعال است — آمادهٔ ضبط");
@@ -461,8 +507,15 @@ public class CaptureService extends Service {
     @Override
     public void onDestroy() {
         stopRecording();
+        try {
+            if (projection != null && projectionCallback != null) {
+                projection.unregisterCallback(projectionCallback);
+            }
+        } catch (Throwable ignored) {
+        }
         try { if (projection != null) projection.stop(); } catch (Throwable ignored) {}
         projection = null;
+        projectionCallback = null;
         instance = null;
         super.onDestroy();
     }
