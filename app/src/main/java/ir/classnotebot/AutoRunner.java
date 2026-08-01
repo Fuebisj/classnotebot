@@ -45,6 +45,29 @@ public class AutoRunner {
     private static final long STEP_DELAY = 3500;
     private static final long FIRST_LOAD_DELAY = 7000;
 
+    /**
+     * Furniture that only exists inside a meeting that has actually started.
+     * Used when config.json does not list its own, which is the normal case on
+     * a device whose config file was written before this check existed.
+     */
+    private static final String[] DEFAULT_ROOM_TEXTS = {
+            "Nothing is being shared",
+            "Please wait for the presenter",
+            "ATTENDEES", "Attendees",
+            "Participants", "Presenters", "Hosts",
+            "Start Sharing", "Share My Screen",
+            "No video feed available",
+            "Type here", "Everyone",
+            "joined meeting",
+            "\u062dاضرین", "\u0634رکت\u200cکنندگان", "\u0645یزبان", "\u06afفتگو"
+    };
+
+    /**
+     * If the room stays unreadable for this long, record anyway. A silent file
+     * that gets discarded costs nothing; a missed lecture cannot be recovered.
+     */
+    private static final long ASSUME_LIVE_AFTER_MS = 4 * 60000L;
+
     private final WebView web;
     private final AppConfig cfg;
     private final ErrorLog log;
@@ -82,7 +105,7 @@ public class AutoRunner {
         h.removeCallbacksAndMessages(null);
         if (was) {
             log.log("auto", "cancelled by user at step " + step);
-            cb.onStatus("اجرای خودکار متوقف شد");
+            cb.onStatus("\u0627جرای خودکار متوقف شد");
         }
     }
 
@@ -151,11 +174,21 @@ public class AutoRunner {
      * starts once the class is really running, so a class that begins half an
      * hour late is still captured from its first minute.
      *
-     * The Adobe Connect HTML client draws most of the room into a canvas, so a
-     * running class can legitimately contain almost no readable text. Treating
-     * "no text" as "still waiting" would therefore hang the whole run until the
-     * timeout and never record anything. A page is only considered blank when
-     * it has no text and no canvas and no media element either.
+     * What a real started class looks like decided the logic here. The room is
+     * drawn inside frames and its audio comes over WebRTC, so the top document
+     * can hold no text, no canvas and no playing media element while seventeen
+     * people are in the meeting and the professor is speaking. Reading that as
+     * "still waiting" is exactly the bug that let a live class go unrecorded.
+     *
+     * So the class counts as started when the room's own furniture is visible
+     * anywhere in any frame, and that beats the waiting text if both appear.
+     * When the page stays unreadable, recording begins anyway after a few
+     * minutes rather than waiting out the timeout with nothing to show.
+     *
+     * The room is never reloaded once we are inside it. Adobe Connect answers a
+     * reload with a "Confirm Navigation" prompt that stops everything until
+     * someone taps it, which defeats the whole point of running unattended, and
+     * a reload can drop us out of the meeting.
      */
     private void waitForHost() {
         final long maxWaitMs = cfg.integer("waitRoom.maxWaitMinutes", 45) * 60000L;
@@ -192,12 +225,15 @@ public class AutoRunner {
             return;
         }
 
-        web.evaluateJavascript(RoomWatch.probeRoom(cfg.array("waitRoom.texts")), raw -> {
+        web.evaluateJavascript(
+                RoomWatch.probeRoom(cfg.array("waitRoom.texts"), roomTexts()), raw -> {
             if (cancelled) return;
             // evaluateJavascript may hand back escaped or plain JSON, so both
             // spellings are checked for every flag.
             String r = raw == null ? "" : raw;
             boolean waiting = has(r, "waiting", "true");
+            boolean inRoom = has(r, "inRoom", "true");
+            boolean playing = !has(r, "playing", "0");
             boolean noText = has(r, "len", "0");
             boolean noCanvas = has(r, "canvas", "0");
             boolean noMedia = has(r, "media", "0");
@@ -205,19 +241,45 @@ public class AutoRunner {
 
             long mins = (System.currentTimeMillis() - waitStartedMs) / 60000L;
 
-            if (!waiting && !blank) {
+            // The attendee list, the chat box and the sharing placeholder only
+            // exist in a meeting that is already running, so they settle it.
+            if (inRoom || playing) {
                 log.log("auto/room", "class is live after " + mins + " min: " + r);
                 step = 6;
                 h.post(this::runStep);
                 return;
             }
 
-            cb.onStatus("در اتاق کلاس هستیم — استاد هنوز کلاس را شروع نکرده ("
-                    + mins + " دقیقه انتظار)");
+            // No waiting screen and something readable on the page: also live.
+            if (!waiting && !blank) {
+                log.log("auto/room", "no waiting screen after " + mins + " min: " + r);
+                step = 6;
+                h.post(this::runStep);
+                return;
+            }
+
+            // Unreadable page for several minutes. Recording a silent file that
+            // later gets discarded is far cheaper than missing the lecture.
+            if (!waiting && waited >= ASSUME_LIVE_AFTER_MS) {
+                log.log("auto/room", "room unreadable for " + mins
+                        + " min, recording anyway: " + r);
+                cb.onStatus("وضعیت اتاق خوانده نشد — برای احتیاط ضبط شروع می‌شود");
+                step = 6;
+                h.post(this::runStep);
+                return;
+            }
+
+            cb.onStatus(waiting
+                    ? ("در اتاق کلاس هستیم — استاد هنوز کلاس را شروع نکرده ("
+                        + mins + " دقیقه انتظار)")
+                    : ("در اتاق کلاس هستیم — صفحه هنوز خوانده نمی‌شود ("
+                        + mins + " دقیقه)"));
 
             long since = System.currentTimeMillis() - lastReloadMs;
-            if (since >= reloadMs) {
-                // Some waiting screens never refresh themselves.
+            // Only a confirmed waiting screen is worth reloading; reloading a
+            // room we are sitting in raises a Confirm Navigation prompt that
+            // would block everything until someone taps it.
+            if (waiting && since >= reloadMs) {
                 lastReloadMs = System.currentTimeMillis();
                 log.log("auto/room", "reloading the waiting room");
                 web.reload();
@@ -226,6 +288,15 @@ public class AutoRunner {
                 h.postDelayed(this::runStep, pollMs);
             }
         });
+    }
+
+    /** Room markers from config.json, falling back to the built-in list. */
+    private JSONArray roomTexts() {
+        JSONArray a = cfg.array("waitRoom.roomTexts");
+        if (a != null && a.length() > 0) return a;
+        JSONArray out = new JSONArray();
+        for (String s : DEFAULT_ROOM_TEXTS) out.put(s);
+        return out;
     }
 
     /** True when the JSON result contains key:value, escaped or not. */
