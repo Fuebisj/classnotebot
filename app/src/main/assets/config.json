@@ -83,10 +83,8 @@
       "title": "\u062a\u0641\u0633\u06cc\u0631 \u0645\u0648\u0636\u0648\u0639\u06cc \u0642\u0631\u0622\u0646",
       "aliases": ["\u062a\u0641\u0633\u06cc\u0631 \u0645\u0648\u0636\u0648\u0639\u06cc \u0642\u0631\u0622\u0646"],
       "schedule": [
-        { "day": "SUNDAY", "start": "10:00", "end": "12:00" },
-        { "day": "SUNDAY", "start": "12:00", "end": "13:00" },
-        { "day": "THURSDAY", "start": "08:00", "end": "10:00" },
-        { "day": "THURSDAY", "start": "16:00", "end": "18:00" }
+        { "day": "SATURDAY", "start": "10:00", "end": "12:00" },
+        { "day": "MONDAY", "start": "10:00", "end": "12:00" }
       ]
     },
     {
