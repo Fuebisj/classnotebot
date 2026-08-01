@@ -12,20 +12,25 @@ import org.json.JSONObject;
  *
  *   courses page -> course -> کلاس مجازی -> ورود به کلاس
  *                -> [live] sit in the room until the professor starts it
- *                -> [archive] play icon of one جلسات برگزار شده row
+ *                -> [archive] come back, then the play icon of one
+ *                   جلسات برگزار شده row
  *                -> force media play -> tell the caller to start recording
  *
- * Three real-site facts shaped this:
+ * Real-site facts that shaped this:
  *
  *  1. A live room only opens after the professor starts it by hand. Until then
  *     the room shows a waiting screen and there is no audio at all, so the
- *     runner stays in the room, re-checks, reloads now and then, and only asks
- *     for recording once the waiting screen is gone.
- *  2. The archive table is printed on the same page as ورود به کلاس, its
- *     heading is not a link, and its play control is an icon with no text, so
- *     archive rows are clicked by position (ArchiveJs).
- *  3. An archive answers "Not Authorized" unless ورود به کلاس was clicked
- *     first, which is exactly the order used here.
+ *     runner stays in the room, re-checks, and only asks for recording once the
+ *     class is really running.
+ *  2. An archive answers "Not Authorized" unless ورود به کلاس was clicked
+ *     first, which the site itself says on the page.
+ *  3. But that click leaves the LMS and lands in the live room, and the archive
+ *     table only exists back on the course activity page. So in archive mode
+ *     the runner remembers that page, clicks ورود به کلاس for the authorisation
+ *     it buys, and then deliberately navigates back before touching the table.
+ *     Without that return the archive button simply recorded the live class.
+ *  4. The archive table's heading is not a link and its play control is an icon
+ *     with no text, so archive rows are clicked by position (ArchiveJs).
  *
  * Every step retries, can be cancelled at any moment, and a failed step logs
  * the labels it actually saw so a wrong text can be fixed in config.json.
@@ -45,6 +50,9 @@ public class AutoRunner {
     private static final long STEP_DELAY = 3500;
     private static final long FIRST_LOAD_DELAY = 7000;
 
+    /** Time given to the course page to come back before reading its table. */
+    private static final long RETURN_DELAY = 8000;
+
     /**
      * Furniture that only exists inside a meeting that has actually started.
      * Used when config.json does not list its own, which is the normal case on
@@ -59,7 +67,7 @@ public class AutoRunner {
             "No video feed available",
             "Type here", "Everyone",
             "joined meeting",
-            "\u062dاضرین", "\u0634رکت\u200cکنندگان", "\u0645یزبان", "\u06afفتگو"
+            "حاضرین", "شرکت‌کنندگان", "میزبان", "گفتگو"
     };
 
     /**
@@ -87,6 +95,10 @@ public class AutoRunner {
     private long waitStartedMs;
     private long lastReloadMs;
 
+    /** The course activity page that carries the archive table. */
+    private String activityUrl = "";
+    private boolean returnedForArchive;
+
     public AutoRunner(WebView web, AppConfig cfg, ErrorLog log, Callback cb) {
         this.web = web;
         this.cfg = cfg;
@@ -105,7 +117,7 @@ public class AutoRunner {
         h.removeCallbacksAndMessages(null);
         if (was) {
             log.log("auto", "cancelled by user at step " + step);
-            cb.onStatus("\u0627جرای خودکار متوقف شد");
+            cb.onStatus("اجرای خودکار متوقف شد");
         }
     }
 
@@ -122,6 +134,8 @@ public class AutoRunner {
         this.tries = 0;
         this.waitStartedMs = 0;
         this.lastReloadMs = 0;
+        this.activityUrl = "";
+        this.returnedForArchive = false;
 
         log.log("auto", "start course=" + courseId + " archive=" + archiveMode);
         cb.onStatus("اجرای خودکار: باز کردن صفحهٔ درس‌ها");
@@ -139,6 +153,9 @@ public class AutoRunner {
                 click(cfg.array("selectors.virtualClassTexts"), "کلاس مجازی", true);
                 break;
             case 2:
+                // This is the page that holds the archive table, so remember it
+                // now: clicking ورود به کلاس is about to navigate away from it.
+                rememberActivityPage();
                 // The site itself says to click this once before opening an
                 // archive, otherwise the archive replies Not Authorized.
                 click(cfg.array("selectors.joinTexts"), "ورود به کلاس", true);
@@ -147,6 +164,8 @@ public class AutoRunner {
                 if (!archiveMode) {
                     step = 5;
                     h.post(this::runStep);
+                } else if (!returnedForArchive) {
+                    returnToActivityPage();
                 } else if (rowClickFailed) {
                     // Last resort: a textual play link.
                     click(cfg.array("selectors.playTexts"), "پخش آرشیو", true);
@@ -163,6 +182,72 @@ public class AutoRunner {
                 ready();
                 break;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Archive
+    // ------------------------------------------------------------------
+
+    private void rememberActivityPage() {
+        String u = web.getUrl() == null ? "" : web.getUrl();
+        String marker = cfg.str("urls.adobeActivityContains", "/mod/adobeconnect/view.php");
+        if (!u.isEmpty() && u.contains(marker)) {
+            activityUrl = u;
+            log.log("auto/archive", "remembered the activity page for the archive table");
+        }
+    }
+
+    /**
+     * Goes back to the course activity page after ورود به کلاس.
+     *
+     * Clicking ورود به کلاس is only there to satisfy the site's own rule that an
+     * archive opened without it answers Not Authorized. The click itself lands
+     * in the live meeting, which is not what the archive button was asked for,
+     * so the runner walks straight back out to the page that lists جلسات برگزار
+     * شده.
+     */
+    private void returnToActivityPage() {
+        returnedForArchive = true;
+        if (activityUrl.isEmpty()) {
+            log.log("auto/archive", "no activity page remembered, reading the table in place");
+            h.post(this::runStep);
+            return;
+        }
+        log.log("auto/archive", "leaving the live room and returning for the archive table");
+        cb.onStatus("اجرای آرشیو: بازگشت به صفحهٔ جلسات برگزار شده");
+        cb.onLoadUrl(activityUrl);
+        h.postDelayed(this::runStep, RETURN_DELAY);
+    }
+
+    /** Clicks the play icon of one archive row, chosen by position. */
+    private void clickArchiveRow() {
+        int rowIndex = cfg.integer("archive.rowIndex", -1);
+        cb.onStatus("اجرای خودکار: باز کردن جلسهٔ آرشیوی‌شده… (تلاش "
+                + (tries + 1) + ")");
+
+        web.evaluateJavascript(ArchiveJs.clickArchiveRow(rowIndex), raw -> {
+            if (cancelled) return;
+            String r = raw == null ? "" : raw;
+            boolean ok = has(r, "ok", "true");
+            log.log("auto/archive-row", (ok ? "clicked " : "failed ") + r);
+
+            if (ok) {
+                step = 6;
+                tries = 0;
+                h.postDelayed(this::runStep, STEP_DELAY);
+                return;
+            }
+
+            tries++;
+            if (tries < ROW_TRIES) {
+                h.postDelayed(this::runStep, RETRY_DELAY);
+            } else {
+                rowClickFailed = true;
+                tries = 0;
+                log.log("auto/archive-row", "giving up on the table, trying play texts");
+                h.postDelayed(this::runStep, RETRY_DELAY);
+            }
+        });
     }
 
     // ------------------------------------------------------------------
@@ -306,37 +391,6 @@ public class AutoRunner {
     }
 
     // ------------------------------------------------------------------
-
-    /** Clicks the play icon of one archive row, chosen by position. */
-    private void clickArchiveRow() {
-        int rowIndex = cfg.integer("archive.rowIndex", -1);
-        cb.onStatus("اجرای خودکار: باز کردن جلسهٔ آرشیوی‌شده… (تلاش "
-                + (tries + 1) + ")");
-
-        web.evaluateJavascript(ArchiveJs.clickArchiveRow(rowIndex), raw -> {
-            if (cancelled) return;
-            String r = raw == null ? "" : raw;
-            boolean ok = has(r, "ok", "true");
-            log.log("auto/archive-row", (ok ? "clicked " : "failed ") + r);
-
-            if (ok) {
-                step = 6;
-                tries = 0;
-                h.postDelayed(this::runStep, STEP_DELAY);
-                return;
-            }
-
-            tries++;
-            if (tries < ROW_TRIES) {
-                h.postDelayed(this::runStep, RETRY_DELAY);
-            } else {
-                rowClickFailed = true;
-                tries = 0;
-                log.log("auto/archive-row", "giving up on the table, trying play texts");
-                h.postDelayed(this::runStep, RETRY_DELAY);
-            }
-        });
-    }
 
     private void click(JSONArray wanted, final String what, final boolean required) {
         cb.onStatus("اجرای خودکار: " + what + "… (تلاش " + (tries + 1) + ")");
