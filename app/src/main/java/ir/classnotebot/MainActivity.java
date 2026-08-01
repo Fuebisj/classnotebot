@@ -46,6 +46,11 @@ import java.io.File;
  * Back to back classes (14-16 then 16-18) are handled without leaving the room:
  * the alarm for the second slot closes the first file, keeps it, and opens a new
  * one, so each class still becomes its own recording.
+ *
+ * Courses and times are edited in ScheduleEditorActivity, never by hand. Long
+ * pressing the LMS button reads the real course titles off the page and stores
+ * them, so the editor can offer them as a list and the automation always
+ * matches what the site actually prints.
  */
 public class MainActivity extends Activity implements AutoRunner.Callback {
 
@@ -53,6 +58,16 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
     private static final int REQ_PROJECTION = 7001;
     private static final int REQ_PERMS = 7002;
+    private static final int REQ_EDIT = 7003;
+
+    /** Collects the course titles the LMS page actually shows. */
+    private static final String JS_COURSE_TITLES =
+            "(function(){try{var out=[],seen={};"
+            + "var as=document.querySelectorAll(\"a[href*='course/view.php']\");"
+            + "for(var i=0;i<as.length;i++){"
+            + "var t=(as[i].innerText||as[i].textContent||'').replace(/\\s+/g,' ').trim();"
+            + "if(t.length>3&&!seen[t]){seen[t]=1;out.push(t);}}"
+            + "return JSON.stringify(out);}catch(e){return '[]';}})()";
 
     /** Set while the activity is alive so an alarm can be handled in place. */
     private static MainActivity live;
@@ -313,6 +328,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
     private void wireButtons() {
         Button btnSchedule = findViewById(R.id.btnSchedule);
+        Button btnEditSchedule = findViewById(R.id.btnEditSchedule);
         Button btnAutoNow = findViewById(R.id.btnAutoNow);
         Button btnAutoArchive = findViewById(R.id.btnAutoArchive);
         Button btnCancelAuto = findViewById(R.id.btnCancelAuto);
@@ -337,6 +353,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                     .show();
             setStatus("برنامهٔ هفتگی فعال است");
         });
+
+        // Add, rename or retime courses without touching config.json by hand.
+        btnEditSchedule.setOnClickListener(v ->
+                startActivityForResult(new Intent(this, ScheduleEditorActivity.class), REQ_EDIT));
 
         btnAutoNow.setOnClickListener(v -> startAuto(false));
         btnAutoArchive.setOnClickListener(v -> startAuto(true));
@@ -416,6 +436,13 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
             probeArchiveTable();
             return true;
         });
+
+        // Long-press the LMS button to memorise the exact course titles the site
+        // prints, so the editor can offer them instead of relying on my typing.
+        btnCourses.setOnLongClickListener(v -> {
+            scrapeCourseTitles();
+            return true;
+        });
     }
 
     /** Runs the whole navigation now, using the class that is in progress. */
@@ -424,7 +451,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         boolean scheduled = slot != null;
         if (slot == null) slot = Scheduler.firstCourse(cfg, 120);
         if (slot == null) {
-            setStatus("هیچ درسی در config.json تعریف نشده");
+            setStatus("هیچ درسی تعریف نشده — دکمهٔ ویرایش درس‌ها را بزنید");
             return;
         }
         if (!scheduled) {
@@ -434,6 +461,49 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         runner.cancel();
         runner = new AutoRunner(web, cfg, log, this);
         runner.start((String) slot[0], (String) slot[1], (Long) slot[2], archiveMode);
+    }
+
+    // ------------------------------------------------------------------
+    // Course titles
+    // ------------------------------------------------------------------
+
+    /**
+     * Reads the course names off the LMS page and stores them, so the editor can
+     * offer the exact strings the site uses. Typing them by hand is what breaks
+     * matching: the site writes Arabic yeh and kaf plus a group suffix.
+     */
+    private void scrapeCourseTitles() {
+        web.evaluateJavascript(JS_COURSE_TITLES, raw -> {
+            String r = unwrap(raw);
+            String message;
+            int n = 0;
+            try {
+                JSONArray arr = new JSONArray(r);
+                n = arr.length();
+                getSharedPreferences(ScheduleEditorActivity.PREFS, MODE_PRIVATE)
+                        .edit()
+                        .putString(ScheduleEditorActivity.KEY_SITE_TITLES, arr.toString())
+                        .apply();
+                if (n == 0) {
+                    message = "در این صفحه نام درسی پیدا نشد. اول دکمهٔ «صفحهٔ درس‌ها» را بزنید.";
+                } else {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < n; i++) {
+                        sb.append("• ").append(arr.optString(i, "")).append('\n');
+                    }
+                    sb.append("\nاین نام‌ها ذخیره شد. در «ویرایش درس‌ها» می‌توانید از فهرست انتخابشان کنید.");
+                    message = sb.toString();
+                }
+            } catch (Throwable t) {
+                message = "خواندن فهرست ناموفق بود:\n" + r;
+            }
+            log.log("courses", "scraped " + n + " titles");
+            new AlertDialog.Builder(this)
+                    .setTitle("نام درس‌ها از سایت")
+                    .setMessage(message)
+                    .setPositiveButton("باشد", null)
+                    .show();
+        });
     }
 
     // ------------------------------------------------------------------
@@ -457,6 +527,20 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+
+        if (req == REQ_EDIT) {
+            // The editor rewrote config.json, so everything derived from it has
+            // to be rebuilt or the automation would keep using the old titles.
+            cfg = AppConfig.load(this);
+            uaMobile = cfg.str("userAgent", uaMobile);
+            uaDesktop = cfg.str("desktopUserAgent", uaDesktop);
+            desktopHosts = cfg.array("desktopUaHosts");
+            runner.cancel();
+            runner = new AutoRunner(web, cfg, log, this);
+            if (res == RESULT_OK) setStatus("برنامهٔ درس‌ها به‌روز شد و زنگ‌ها دوباره چیده شد");
+            return;
+        }
+
         if (req == REQ_PROJECTION) {
             if (res == RESULT_OK && data != null) {
                 Intent i = new Intent(this, CaptureService.class)
@@ -541,12 +625,13 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     }
 
     private void showDiagnostics() {
-        String extra = "\n\nفایل تنطیمات:\n" + cfg.externalFile
+        String extra = "\n\nفایل تنظیمات:\n" + cfg.externalFile
                 + "\n\nوضعیت سرویس: "
                 + (CaptureService.hasProjection() ? "اجازهٔ ضبط فعال" : "اجازهٔ ضبط ندارد")
                 + "\nضبط در جریان: " + (CaptureService.isRecording() ? "بله" : "خیر")
                 + "\nاجرای خودکار: " + (runner.isRunning() ? "در جریان" : "متوقف")
                 + "\nدرس جاری: " + (currentCourseId.isEmpty() ? "—" : currentCourseId)
+                + "\nتعداد درس‌ها: " + cfg.array("courses").length()
                 + "\n\nUser-Agent جاری:\n" + web.getSettings().getUserAgentString();
         new AlertDialog.Builder(this)
                 .setTitle("تشخیص محیط")
