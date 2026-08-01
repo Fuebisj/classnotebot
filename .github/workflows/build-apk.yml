@@ -42,12 +42,14 @@ jobs:
       - name: Collect APK
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/debug/app-debug.apk out/ClassNoteBot.apk
+          cp app/build/outputs/apk/debug/app-debug.apk out/Rahyab.apk
           ls -lh out
 
+      # Named after the variant, so a download from this branch can never be
+      # confused with the normal build sitting next to it in the Actions list.
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: ClassNoteBot-APK
-          path: out/ClassNoteBot.apk
+          name: Rahyab-APK
+          path: out/Rahyab.apk
           if-no-files-found: error

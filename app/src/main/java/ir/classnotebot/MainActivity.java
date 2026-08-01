@@ -40,7 +40,13 @@ import org.json.JSONObject;
 import java.io.File;
 
 /**
- * Phase 2: the whole run is unattended.
+ * Rahyab build.
+ *
+ * Same recorder as the normal app, with one difference: the route it takes
+ * through the university site is no longer fixed in the source. تنظیمات
+ * مسیریابی opens PathEditorActivity, where the addresses, the button texts and
+ * the marks that identify a live room can be changed on the device. It installs
+ * beside the normal app and keeps its own settings file.
  *
  * One hard-won detail: Adobe Connect refuses to run a live room for a mobile
  * user agent and shows "Use the mobile app to join a room" instead. Turning on
@@ -171,7 +177,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
         live = this;
 
-        setStatus("آماده | Android API " + Build.VERSION.SDK_INT
+        setStatus("رهیاب | Android API " + Build.VERSION.SDK_INT
                 + " | ضبط داخلی: "
                 + (Diagnostics.playbackCaptureSupported() ? "پشتیبانی می‌شود" : "پشتیبانی نمی‌شود")
                 + (Credentials.has(this) ? " | رمز ذخیره شده" : ""));
@@ -736,6 +742,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     private void wireButtons() {
         Button btnSchedule = findViewById(R.id.btnSchedule);
         Button btnEditSchedule = findViewById(R.id.btnEditSchedule);
+        Button btnPaths = findViewById(R.id.btnPaths);
         Button btnAutoNow = findViewById(R.id.btnAutoNow);
         Button btnAutoArchive = findViewById(R.id.btnAutoArchive);
         Button btnCancelAuto = findViewById(R.id.btnCancelAuto);
@@ -765,6 +772,11 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         // Add, rename or retime courses without touching config.json by hand.
         btnEditSchedule.setOnClickListener(v ->
                 startActivityForResult(new Intent(this, ScheduleEditorActivity.class), REQ_EDIT));
+
+        // The route through the site: addresses, button texts, room markers.
+        // Shares REQ_EDIT so the config and the runner are rebuilt on return.
+        btnPaths.setOnClickListener(v ->
+                startActivityForResult(new Intent(this, PathEditorActivity.class), REQ_EDIT));
 
         btnAutoNow.setOnClickListener(v -> startAuto(false));
 
@@ -952,16 +964,18 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         super.onActivityResult(req, res, data);
 
         if (req == REQ_EDIT) {
-            // The editor rewrote config.json, so everything derived from it has
-            // to be rebuilt or the automation would keep using the old titles.
+            // An editor rewrote config.json, so everything derived from it has
+            // to be rebuilt or the automation would keep using the old values.
             cfg = AppConfig.load(this);
             uaMobile = cfg.str("userAgent", uaMobile);
             uaDesktop = cfg.str("desktopUserAgent", uaDesktop);
             desktopHosts = cfg.array("desktopUaHosts");
+            if (!uaMobile.isEmpty()) web.getSettings().setUserAgentString(uaFor(
+                    web.getUrl() == null ? "" : web.getUrl()));
             stopBatch(false);
             runner.cancel();
             runner = new AutoRunner(web, cfg, log, this);
-            if (res == RESULT_OK) setStatus("برنامهٔ درس‌ها به‌روز شد و زنگ‌ها دوباره چیده شد");
+            if (res == RESULT_OK) setStatus("تنظیمات به‌روز شد و دوباره خوانده شد");
             return;
         }
 
@@ -1057,7 +1071,8 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     }
 
     private void showDiagnostics() {
-        String extra = "\n\nفایل تنظیمات:\n" + cfg.externalFile
+        String extra = "\n\nنسخه: رهیاب"
+                + "\nفایل تنظیمات:\n" + cfg.externalFile
                 + "\n\nوضعیت سرویس: "
                 + (CaptureService.hasProjection() ? "اجازهٔ ضبط فعال" : "اجازهٔ ضبط ندارد")
                 + "\nضبط در جریان: " + (CaptureService.isRecording() ? "بله" : "خیر")
@@ -1149,7 +1164,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 .setPositiveButton("اشتراک", (d, w) -> {
                     Intent send = new Intent(Intent.ACTION_SEND);
                     send.setType("text/plain");
-                    send.putExtra(Intent.EXTRA_SUBJECT, "ClassNoteBot log");
+                    send.putExtra(Intent.EXTRA_SUBJECT, "Rahyab log");
                     send.putExtra(Intent.EXTRA_TEXT, text);
                     startActivity(Intent.createChooser(send, "اشتراک گزارش"));
                 })
@@ -1157,7 +1172,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                     try {
                         ClipboardManager cb =
                                 (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                        cb.setPrimaryClip(ClipData.newPlainText("ClassNoteBot log", text));
+                        cb.setPrimaryClip(ClipData.newPlainText("Rahyab log", text));
                         Toast.makeText(this, "کپی شد", Toast.LENGTH_SHORT).show();
                     } catch (Throwable t) {
                         Toast.makeText(this, "کپی نشد: " + t, Toast.LENGTH_LONG).show();
