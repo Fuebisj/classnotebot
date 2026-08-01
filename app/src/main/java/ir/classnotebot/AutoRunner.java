@@ -10,6 +10,7 @@ import android.webkit.WebView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -36,14 +37,18 @@ import java.util.regex.Pattern;
  *     it buys, and then deliberately navigates back before touching the table.
  *  4. The archive table's heading is not a link and its play control is an icon
  *     with no text, so archive rows are clicked by position (ArchiveJs).
- *  5. An archive opens paused behind a Play Recording overlay. Recording that
- *     moment produces a silent file, so the player is started and watched
- *     before recording is asked for, and its length becomes the stop time.
- *  6. That overlay ignores scripted clicks and it ignores the keyboard: the
- *     grey triangle in the middle of the player has to be physically pressed.
- *     So the runner sends the WebView genuine touch events, aimed at where the
- *     script reports the button to be, and keeps trying other spots when the
- *     player still does not move.
+ *  5. An archive opens paused behind a Play Recording overlay. Recording at
+ *     that moment produces a silent file, so the player is started and watched
+ *     before recording is asked for.
+ *  6. That overlay ignores scripted clicks and the keyboard alike: the grey
+ *     triangle in the middle has to be physically pressed. So the runner sends
+ *     the WebView genuine touch events, aimed at where the script reports the
+ *     button to be.
+ *  7. The archive player has no video element and never reports whether it is
+ *     playing. The overlay is the only honest signal: while it is there the
+ *     session is paused, and the instant it disappears the session is running.
+ *     That moment is when recording starts, and it is also when touching must
+ *     stop, since pressing play again would pause the session.
  *
  * Every step retries, can be cancelled at any moment, and a failed step logs
  * the labels it actually saw so a wrong text can be fixed in config.json.
@@ -75,8 +80,11 @@ public class AutoRunner {
     private static final int PLAY_TRIES = 8;
     private static final long PLAY_DELAY = 4000;
 
-    /** Extra time added to a session's own length before the recorder stops. */
-    private static final long PLAY_TAIL_MS = 120000;
+    /** Added to a session's known length so its last words are not clipped. */
+    private static final long PLAY_TAIL_MS = 90000;
+
+    /** Below this, the script is only guessing where the play button is. */
+    private static final int TRUSTED_SCORE = 5;
 
     /**
      * Where to press when the script cannot say where the button is. The player
@@ -142,6 +150,12 @@ public class AutoRunner {
     private int playTries;
     private int taps;
 
+    /** True once the Play Recording overlay has been seen at least once. */
+    private boolean sawOverlay;
+
+    /** Length of the chosen archive session, read from the table, in seconds. */
+    private int sessionSeconds;
+
     public AutoRunner(WebView web, AppConfig cfg, ErrorLog log, Callback cb) {
         this.web = web;
         this.cfg = cfg;
@@ -192,6 +206,8 @@ public class AutoRunner {
         this.archiveRow = rowIndex;
         this.playTries = 0;
         this.taps = 0;
+        this.sawOverlay = false;
+        this.sessionSeconds = 0;
 
         log.log("auto", "start course=" + courseId + " archive=" + archiveMode
                 + " row=" + (rowIndex == ROW_FROM_CONFIG ? "config" : rowIndex));
@@ -283,11 +299,12 @@ public class AutoRunner {
     }
 
     /**
-     * Counts the archive rows before anything is clicked.
+     * Counts the archive rows, and notes how long the chosen one lasts.
      *
      * Recording every past session one after another only works if somebody
-     * knows how many there are, and only the page knows that. The count is
-     * handed to the caller, which turns it into a queue.
+     * knows how many there are, and only the page knows that. The length matters
+     * just as much: the player hides it, but the table prints it, and without it
+     * a finished session would only be noticed after five minutes of silence.
      */
     private void countArchiveRows() {
         cb.onStatus("اجرای آرشیو: خواندن فهرست جلسات برگزار شده");
@@ -298,15 +315,26 @@ public class AutoRunner {
             int count = intOf(r, "rowCount");
             log.log("auto/archive", "table rows = " + count);
             if (count > 0) cb.onArchiveRows(count);
+
+            sessionSeconds = durationOf(r, wantedRow());
+            if (sessionSeconds > 0) {
+                log.log("auto/archive", "the table says this session lasts "
+                        + (sessionSeconds / 60) + " min");
+            }
             h.postDelayed(this::runStep, RETRY_DELAY);
         });
     }
 
-    /** Clicks the play icon of one archive row, chosen by position. */
-    private void clickArchiveRow() {
-        int rowIndex = (archiveRow == ROW_FROM_CONFIG)
+    /** The row this run is after: explicit, or whatever config.json asks for. */
+    private int wantedRow() {
+        return (archiveRow == ROW_FROM_CONFIG)
                 ? cfg.integer("archive.rowIndex", -1)
                 : archiveRow;
+    }
+
+    /** Clicks the play icon of one archive row, chosen by position. */
+    private void clickArchiveRow() {
+        int rowIndex = wantedRow();
         cb.onStatus("اجرای خودکار: باز کردن جلسهٔ "
                 + (rowIndex < 0 ? "آخر" : ("شمارهٔ " + rowIndex))
                 + "… (تلاش " + (tries + 1) + ")");
@@ -322,6 +350,7 @@ public class AutoRunner {
                 tries = 0;
                 playTries = 0;
                 taps = 0;
+                sawOverlay = false;
                 h.postDelayed(this::runStep, STEP_DELAY);
                 return;
             }
@@ -343,21 +372,24 @@ public class AutoRunner {
      *
      * The grey triangle under "Play Recording" is the only way to start the
      * session: the overlay refuses scripted events and the player has no
-     * keyboard shortcut. So the script gets one polite attempt, and after that
-     * every remaining attempt is a real touch delivered to the WebView, aimed
-     * first at the spot the script reports the button to be and then at a few
-     * sensible places in case it could not see it at all.
+     * keyboard shortcut. So the script gets one polite attempt, and every
+     * remaining attempt is a real touch delivered to the WebView, aimed at the
+     * spot the script reports the button to be.
      *
-     * Pressing play a second time after it started would pause the session, so
-     * touching stops the moment the player reports it is running.
+     * Knowing when to stop matters as much as pressing. This player exposes no
+     * media element and never says whether it is playing, so the overlay is the
+     * signal: once it has been seen and is then gone, the session is running.
+     * At that instant touching must stop, because another press would pause it,
+     * and recording should begin immediately, otherwise the opening minute of
+     * the lecture is lost while the runner keeps checking.
      *
-     * When the player reports its length, that becomes the recording's end time,
-     * so the session closes itself and the next one can begin.
+     * A candidate the script does not really trust is never pressed on the
+     * reported spot: that is how five touches once landed on the chat tab.
      */
     private void archivePlay() {
         // Only the very first attempt bothers with scripted events. They have
-        // never once worked on this player, and a scripted click that did land
-        // after a successful touch would pause the session again.
+        // never once worked on this player, and a scripted click landing after
+        // a successful touch would pause the session again.
         boolean pressNow = (playTries == 0);
         cb.onStatus(playTries == 0
                 ? "آرشیو باز شد — زدن دکمهٔ پخش"
@@ -369,40 +401,68 @@ public class AutoRunner {
             log.log("auto/archive-play", "try " + (playTries + 1) + " -> " + r);
 
             boolean playing = has(r, "playing", "true");
+            boolean overlay = has(r, "dlg", "true");
             int cur = intOf(r, "cur");
             int dur = intOf(r, "dur");
 
+            if (overlay) sawOverlay = true;
+
+            // A player that does report itself is believed at once.
             if (playing || cur > 0) {
-                if (dur > 0) {
-                    endMillis = System.currentTimeMillis() + dur * 1000L + PLAY_TAIL_MS;
-                    log.log("auto/archive-play", "session length " + dur + "s");
-                    cb.onStatus("پخش آرشیو شروع شد — طول جلسه "
-                            + (dur / 60) + " دقیقه");
-                }
-                step = 7;
-                h.post(this::ready);
+                if (dur > 0) sessionSeconds = dur;
+                startedPlaying("player reports playback");
+                return;
+            }
+
+            // The overlay was there and now it is not: the session started.
+            if (sawOverlay && !overlay) {
+                startedPlaying("the Play Recording overlay is gone");
                 return;
             }
 
             playTries++;
 
             if (playTries < PLAY_TRIES) {
-                // The page cannot be talked into playing, so press it for real.
                 cb.onStatus("دکمهٔ پخش با لمس واقعی زده می‌شود… (" + playTries + ")");
-                tapPlayButton(intOf(r, "bx"), intOf(r, "by"),
-                        intOf(r, "pw"), intOf(r, "ph"));
+                int bs = intOf(r, "bs");
+                if (bs >= TRUSTED_SCORE) {
+                    tapPlayButton(intOf(r, "bx"), intOf(r, "by"),
+                            intOf(r, "pw"), intOf(r, "ph"));
+                } else {
+                    // Whatever the script found is not a play control, so press
+                    // where the button usually sits instead of trusting it.
+                    tapPlayButton(-1, -1, 0, 0);
+                }
                 h.postDelayed(this::runStep, PLAY_DELAY);
             } else {
-                // The player may be drawn on a canvas with no readable state,
-                // in which case it may well be playing while saying nothing.
-                // Recording a file that later gets discarded for silence is
-                // cheaper than skipping the session altogether.
+                // Nothing readable ever appeared. Recording a file that later
+                // gets discarded for silence is cheaper than skipping a session.
                 log.log("auto/archive-play", "player state unreadable, recording anyway");
                 cb.onStatus("وضعیت پخش خوانده نشد — ضبط به هر حال شروع می‌شود");
                 step = 7;
                 h.post(this::ready);
             }
         });
+    }
+
+    /**
+     * The archive is running: fix the end time and start recording at once.
+     *
+     * The length comes from the archive table rather than the player, which
+     * never reveals it. With it the recording closes itself right after the
+     * session ends and the next one can begin; without it the only way out is
+     * five minutes of silence.
+     */
+    private void startedPlaying(String why) {
+        if (sessionSeconds > 0) {
+            endMillis = System.currentTimeMillis() + sessionSeconds * 1000L + PLAY_TAIL_MS;
+            cb.onStatus("پخش آرشیو شروع شد — طول جلسه "
+                    + (sessionSeconds / 60) + " دقیقه");
+        }
+        log.log("auto/archive-play", why + ", recording now (length "
+                + (sessionSeconds > 0 ? (sessionSeconds + "s") : "unknown") + ")");
+        step = 7;
+        h.post(this::ready);
     }
 
     /**
@@ -416,9 +476,9 @@ public class AutoRunner {
      * Two details decide whether it works at all. The event must claim to come
      * from a touchscreen, otherwise it can be discarded as coming from nowhere.
      * And it must land on the button: the script reports the button's centre in
-     * page pixels, which is rescaled here onto the view. When the script saw
-     * nothing, successive attempts walk through a few likely spots instead of
-     * pressing the same wrong place again.
+     * page pixels, which is rescaled here onto the view. When the script has
+     * nothing trustworthy to offer, successive attempts walk through a few
+     * likely spots instead of pressing the same wrong place again.
      *
      * @param bx button centre X in CSS pixels, or -1 when unknown
      * @param by button centre Y in CSS pixels, or -1 when unknown
@@ -643,6 +703,60 @@ public class AutoRunner {
         return -1;
     }
 
+    /**
+     * Pulls one archive row's length, in seconds, out of a probe result.
+     *
+     * The row text carries a start date, an end time and a length, and only the
+     * length is written as hours:minutes:seconds, so the longest hh:mm:ss in the
+     * row is the one wanted. A row still in progress has no length at all, which
+     * simply yields zero.
+     *
+     * @param row the 1-based row, or -1 for the last one
+     * @return the length in seconds, or 0 when the table does not say
+     */
+    private static int durationOf(String json, int row) {
+        try {
+            Matcher rows = Pattern.compile("\\\\?\"row\\\\?\"\\s*:\\s*(\\d+)").matcher(json);
+            ArrayList<Integer> starts = new ArrayList<>();
+            ArrayList<Integer> numbers = new ArrayList<>();
+            while (rows.find()) {
+                starts.add(rows.start());
+                numbers.add(Integer.parseInt(rows.group(1)));
+            }
+            if (starts.isEmpty()) return 0;
+
+            int idx = -1;
+            if (row < 0) {
+                idx = starts.size() - 1;
+            } else {
+                for (int i = 0; i < numbers.size(); i++) {
+                    if (numbers.get(i) == row) {
+                        idx = i;
+                        break;
+                    }
+                }
+            }
+            if (idx < 0) return 0;
+
+            int from = starts.get(idx);
+            int to = (idx + 1 < starts.size()) ? starts.get(idx + 1) : json.length();
+            Matcher t = Pattern.compile("(\\d{1,2}):(\\d{2}):(\\d{2})")
+                    .matcher(json.substring(from, to));
+
+            int best = 0;
+            while (t.find()) {
+                int secs = Integer.parseInt(t.group(1)) * 3600
+                        + Integer.parseInt(t.group(2)) * 60
+                        + Integer.parseInt(t.group(3));
+                if (secs > best) best = secs;
+            }
+            // A wildly long reading is a misparse, not a lecture.
+            return best > 6 * 3600 ? 0 : best;
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
     // ------------------------------------------------------------------
 
     private void click(JSONArray wanted, final String what, final boolean required) {
@@ -681,7 +795,14 @@ public class AutoRunner {
         });
     }
 
-    /** The class is really running: unmute anything playable and record. */
+    /**
+     * The class is really running: unmute anything playable and record.
+     *
+     * An archive is already playing by the time this is reached and every second
+     * spent here is a second of the session that never reaches the file, so the
+     * pause before recording is kept short. A live class can afford the longer
+     * settle, since it has usually only just been opened by the professor.
+     */
     private void ready() {
         if (cancelled) return;
         step = 7;
@@ -693,7 +814,7 @@ public class AutoRunner {
                     ? "پخش آرشیو در جریان است — شروع ضبط"
                     : "کلاس در جریان است — شروع ضبط");
             cb.onReadyToRecord(label, endMillis);
-        }, 4000);
+        }, archiveMode ? 1200 : 4000);
     }
 
     private JSONArray aliasesOf(String courseId, String courseTitle) {
