@@ -9,9 +9,11 @@ import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.InputType;
 import android.util.Log;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
@@ -21,6 +23,9 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.net.http.SslError;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -47,10 +52,11 @@ import java.io.File;
  * the alarm for the second slot closes the first file, keeps it, and opens a new
  * one, so each class still becomes its own recording.
  *
- * Courses and times are edited in ScheduleEditorActivity, never by hand. Long
- * pressing the LMS button reads the real course titles off the page and stores
- * them, so the editor can offer them as a list and the automation always
- * matches what the site actually prints.
+ * The saved login works like the browser's password manager: the first manual
+ * sign in is captured and offered for saving, and from then on an expired
+ * session is repaired without anyone being present. It is limited to the
+ * university's own login host and gives up after a few failures, so a changed
+ * password can never turn into a lockout loop.
  */
 public class MainActivity extends Activity implements AutoRunner.Callback {
 
@@ -59,6 +65,12 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     private static final int REQ_PROJECTION = 7001;
     private static final int REQ_PERMS = 7002;
     private static final int REQ_EDIT = 7003;
+
+    /** Give up after this many automatic sign in attempts per app run. */
+    private static final int MAX_LOGIN_TRIES = 3;
+
+    /** Never retry a sign in faster than this. */
+    private static final long LOGIN_COOLDOWN_MS = 20000;
 
     /** Collects the course titles the LMS page actually shows. */
     private static final String JS_COURSE_TITLES =
@@ -86,6 +98,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
     /** Course whose room we are currently sitting in, if any. */
     private String currentCourseId = "";
+
+    private int loginTries = 0;
+    private long lastLoginAt = 0L;
+    private boolean savePromptOpen = false;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -121,7 +137,8 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
         setStatus("آماده | Android API " + Build.VERSION.SDK_INT
                 + " | ضبط داخلی: "
-                + (Diagnostics.playbackCaptureSupported() ? "پشتیبانی می‌شود" : "پشتیبانی نمی‌شود"));
+                + (Diagnostics.playbackCaptureSupported() ? "پشتیبانی می‌شود" : "پشتیبانی نمی‌شود")
+                + (Credentials.has(this) ? " | رمز ذخیره شده" : ""));
 
         handleAutoIntent(getIntent());
     }
@@ -155,6 +172,9 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         long end = intent.getLongExtra(Scheduler.EXTRA_END_MILLIS, 0L);
 
         log.log("auto", "autorun requested for " + id);
+
+        // A fresh class deserves a fresh budget of sign in attempts.
+        loginTries = 0;
 
         if (!CaptureService.hasProjection()) {
             setStatus("وقت کلاس رسید ولی اجازهٔ ضبط فعال نیست — دکمهٔ فعال‌سازی ضبط را بزنید");
@@ -251,6 +271,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
         WebView.setWebContentsDebuggingEnabled(true);
 
+        // The bridge only accepts anything while the university login page is
+        // open; see onCapturedCredentials.
+        web.addJavascriptInterface(new AuthBridge(), "cnbAuth");
+
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
@@ -273,6 +297,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 CookieManager.getInstance().flush();
                 lastLoadedHost = Uri.parse(url).getHost() == null ? "" : Uri.parse(url).getHost();
                 log.log("nav", "loaded " + ErrorLog.safeUrl(url));
+                if (isAuthHost(url)) {
+                    web.evaluateJavascript(LoginJs.watchSubmit(),
+                            r -> log.log("login", "capture hook " + r));
+                }
                 checkSession();
             }
 
@@ -323,6 +351,129 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     }
 
     // ------------------------------------------------------------------
+    // Saved login
+    // ------------------------------------------------------------------
+
+    /** True only for the university's own sign in hosts. */
+    private boolean isAuthHost(String url) {
+        String host = Uri.parse(url == null ? "" : url).getHost();
+        if (host == null) return false;
+        String auth = cfg.str("urls.authHost", "auth.cfu.ac.ir");
+        String sso = Uri.parse(cfg.str("urls.sso", "https://sso.cfu.ac.ir/")).getHost();
+        return (!auth.isEmpty() && host.contains(auth))
+                || (sso != null && !sso.isEmpty() && host.contains(sso));
+    }
+
+    /** Receives what was typed into the login form. */
+    private class AuthBridge {
+        @JavascriptInterface
+        public void captured(final String user, final String pass) {
+            runOnUiThread(() -> onCapturedCredentials(user, pass));
+        }
+    }
+
+    private void onCapturedCredentials(String user, String pass) {
+        if (pass == null || pass.isEmpty()) return;
+
+        // Any page could call into the bridge, so the offer is only made while
+        // the real login page is the one on screen.
+        if (!isAuthHost(web.getUrl())) {
+            log.log("login", "ignored a capture from an unexpected host");
+            return;
+        }
+        if (savePromptOpen) return;
+
+        final String u = user == null ? "" : user;
+        if (pass.equals(Credentials.pass(this)) && u.equals(Credentials.user(this))) return;
+
+        savePromptOpen = true;
+        boolean replacing = Credentials.has(this);
+        new AlertDialog.Builder(this)
+                .setTitle(replacing ? "رمز تازه جایگزین شود؟" : "نام کاربری و رمز ذخیره شود؟")
+                .setMessage("نام کاربری: " + (u.isEmpty() ? "—" : u)
+                        + "\n\nرمز فقط روی همین دستگاه و به‌صورت رمزنگاری‌شده نگه داشته می‌شود، "
+                        + "در گزارش خطا نوشته نمی‌شود و جایی ارسال نمی‌شود.\n\n"
+                        + "بعد از این، هر وقت نشست منقضی شود برنامه خودش وارد می‌شود.")
+                .setPositiveButton("ذخیره کن", (d, w) -> {
+                    Credentials.save(this, u, pass);
+                    Credentials.setAutoLogin(this, true);
+                    setStatus("رمز ذخیره شد — از این پس ورود خودکار انجام می‌شود");
+                })
+                .setNegativeButton("نه", null)
+                .setOnDismissListener(d -> savePromptOpen = false)
+                .show();
+    }
+
+    /** Fills the saved login into the form on screen and submits it. */
+    private void autoLogin() {
+        loginTries++;
+        lastLoginAt = System.currentTimeMillis();
+        setStatus("صفحهٔ ورود باز شد — ورود خودکار با رمز ذخیره‌شده (تلاش " + loginTries + ")");
+        log.log("login", "auto sign in attempt " + loginTries);
+        // Only the outcome word is logged, never the values themselves.
+        web.evaluateJavascript(LoginJs.fillAndSubmit(Credentials.user(this), Credentials.pass(this)),
+                r -> log.log("login", "fill result " + r));
+    }
+
+    private void credentialsDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = (int) (12 * getResources().getDisplayMetrics().density);
+        box.setPadding(p, p, p, p);
+
+        final EditText user = new EditText(this);
+        user.setHint("نام کاربری");
+        user.setSingleLine(true);
+        user.setText(Credentials.user(this));
+        box.addView(user);
+
+        final EditText pass = new EditText(this);
+        pass.setHint("رمز عبور");
+        pass.setSingleLine(true);
+        pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pass.setText(Credentials.pass(this));
+        box.addView(pass);
+
+        final CheckBox show = new CheckBox(this);
+        show.setText("نمایش رمز");
+        show.setOnCheckedChangeListener((v, on) -> pass.setInputType(on
+                ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)));
+        box.addView(show);
+
+        final CheckBox auto = new CheckBox(this);
+        auto.setText("ورود خودکار هنگام منقضی شدن نشست");
+        auto.setChecked(Credentials.autoLogin(this));
+        box.addView(auto);
+
+        TextView note = new TextView(this);
+        note.setTextSize(11f);
+        note.setText(Credentials.has(this)
+                ? (Credentials.encrypted(this)
+                    ? "وضعیت: ذخیره‌شده و رمزنگاری‌شده با کلید امن اندروید"
+                    : "وضعیت: ذخیره‌شده، ولی این دستگاه کلید امن ندارد و فقط کدگذاری شده است")
+                : "وضعیت: چیزی ذخیره نشده");
+        box.addView(note);
+
+        new AlertDialog.Builder(this)
+                .setTitle("رمز ذخیره‌شده")
+                .setView(box)
+                .setPositiveButton("ذخیره", (d, w) -> {
+                    Credentials.save(this, user.getText().toString().trim(),
+                            pass.getText().toString());
+                    Credentials.setAutoLogin(this, auto.isChecked());
+                    loginTries = 0;
+                    setStatus("رمز ذخیره شد");
+                })
+                .setNeutralButton("حذف", (d, w) -> {
+                    Credentials.clear(this);
+                    setStatus("رمز ذخیره‌شده پاک شد");
+                })
+                .setNegativeButton("بی‌خیال", null)
+                .show();
+    }
+
+    // ------------------------------------------------------------------
     // Buttons
     // ------------------------------------------------------------------
 
@@ -333,6 +484,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         Button btnAutoArchive = findViewById(R.id.btnAutoArchive);
         Button btnCancelAuto = findViewById(R.id.btnCancelAuto);
         Button btnLogin = findViewById(R.id.btnLogin);
+        Button btnCreds = findViewById(R.id.btnCreds);
         Button btnCourses = findViewById(R.id.btnCourses);
         Button btnDiag = findViewById(R.id.btnDiag);
         Button btnGrant = findViewById(R.id.btnGrant);
@@ -370,8 +522,23 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                     : "اجرای خودکاری در جریان نبود");
         });
 
-        btnLogin.setOnClickListener(v ->
-                loadWithUa(cfg.str("urls.sso", "https://sso.cfu.ac.ir/servicedesk")));
+        btnLogin.setOnClickListener(v -> {
+            loginTries = 0;
+            loadWithUa(cfg.str("urls.sso", "https://sso.cfu.ac.ir/servicedesk"));
+        });
+
+        btnCreds.setOnClickListener(v -> credentialsDialog());
+
+        // Long-press: sign in right now with the saved login.
+        btnCreds.setOnLongClickListener(v -> {
+            if (!Credentials.has(this)) {
+                Toast.makeText(this, "رمزی ذخیره نشده", Toast.LENGTH_SHORT).show();
+                return true;
+            }
+            loginTries = 0;
+            autoLogin();
+            return true;
+        });
 
         btnCourses.setOnClickListener(v ->
                 loadWithUa(cfg.str("urls.lms", "https://lms3.cfu.ac.ir/my/courses.php")));
@@ -457,6 +624,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         if (!scheduled) {
             setStatus("الآن کلاسی در برنامه نیست — اولین درس امتحان می‌شود");
         }
+        loginTries = 0;
         currentCourseId = (String) slot[0];
         runner.cancel();
         runner = new AutoRunner(web, cfg, log, this);
@@ -584,8 +752,21 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
             // Only a real password field means the session is gone. Being on the
             // SSO host is normal, because the portal itself lives there.
             boolean expired = r.contains("\"loginForm\":true");
-            if (expired) {
-                setStatus("نشست ورود معتبر نیست — لطفاً دستی وارد شوید");
+            if (!expired) {
+                loginTries = 0;
+                return;
+            }
+
+            boolean canRetry = System.currentTimeMillis() - lastLoginAt > LOGIN_COOLDOWN_MS;
+            if (Credentials.has(this) && Credentials.autoLogin(this)
+                    && loginTries < MAX_LOGIN_TRIES && canRetry) {
+                autoLogin();
+            } else if (Credentials.has(this) && loginTries >= MAX_LOGIN_TRIES) {
+                // Hammering a wrong password is how accounts get locked.
+                setStatus("ورود خودکار چند بار ناموفق بود — احتمالاً رمز عوض شده، دستی وارد شوید");
+                log.log("login", "giving up after " + loginTries + " attempts");
+            } else if (!Credentials.has(this)) {
+                setStatus("نشست ورود معتبر نیست — یک‌بار دستی وارد شوید تا رمز ذخیره شود");
             }
         });
     }
@@ -632,6 +813,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 + "\nاجرای خودکار: " + (runner.isRunning() ? "در جریان" : "متوقف")
                 + "\nدرس جاری: " + (currentCourseId.isEmpty() ? "—" : currentCourseId)
                 + "\nتعداد درس‌ها: " + cfg.array("courses").length()
+                + "\nرمز ذخیره‌شده: "
+                + (Credentials.has(this)
+                    ? (Credentials.encrypted(this) ? "بله (رمزنگاری‌شده)" : "بله (بدون کلید امن)")
+                    : "خیر")
                 + "\n\nUser-Agent جاری:\n" + web.getSettings().getUserAgentString();
         new AlertDialog.Builder(this)
                 .setTitle("تشخیص محیط")
