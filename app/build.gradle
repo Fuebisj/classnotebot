@@ -7,7 +7,14 @@ android {
     compileSdk 34
 
     defaultConfig {
-        applicationId "ir.classnotebot"
+        // Rahyab is a separate build, not a replacement.
+        //
+        // A different applicationId means Android treats it as its own app: it
+        // installs next to the normal one instead of over it, and it gets its
+        // own Android/data/<id>/files/config.json. So experimenting with the
+        // routing settings here can never damage a working setup, and both can
+        // be kept installed at the same time.
+        applicationId "ir.classnotebot.rahyab"
         // AudioPlaybackCapture requires Android 10 (API 29). Do NOT lower this.
         minSdk 29
         // Keep targetSdk at 33 on purpose: Android 14 (API 34) forces a new
@@ -15,7 +22,7 @@ android {
         // unattended recording. Do NOT raise this without redesigning capture.
         targetSdk 33
         versionCode 7
-        versionName "1.6-archive-batch"
+        versionName "1.6-rahyab"
     }
 
     buildTypes {
