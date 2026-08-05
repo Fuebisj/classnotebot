@@ -14,8 +14,8 @@ android {
         // MediaProjection consent for every capture session, which would break
         // unattended recording. Do NOT raise this without redesigning capture.
         targetSdk 33
-        versionCode 10
-        versionName "1.9-projection-fix"
+        versionCode 11
+        versionName "2.0-final-main"
     }
 
     buildTypes {
