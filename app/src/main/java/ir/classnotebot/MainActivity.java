@@ -7,6 +7,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -15,6 +16,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
@@ -31,6 +33,7 @@ import android.net.http.SslError;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -44,10 +47,14 @@ import java.io.FileInputStream;
 import java.io.InputStreamReader;
 
 /**
- * Main UI. Startup is intentionally defensive: after a BlueStacks / MediaProjection
- * crash the sticky capture service used to come back half-dead and blank the app.
- * onCreate now never depends on a live projection, always paints the toolbar first,
- * and surfaces the last crash file if one exists.
+ * Main UI.
+ *
+ * Critical BlueStacks fact from crash logs:
+ *   MissingWebViewPackageException: Failed to load WebView provider: No WebView installed
+ *
+ * If WebView sits in XML, setContentView crashes before any UI is shown.
+ * WebView is therefore created in code inside webHost. If the system provider
+ * is missing, the toolbar still opens and the user sees a clear repair message.
  */
 public class MainActivity extends Activity implements AutoRunner.Callback {
 
@@ -72,11 +79,13 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
     private static MainActivity live;
 
+    private FrameLayout webHost;
     private WebView web;
     private TextView status;
     private AppConfig cfg;
     private ErrorLog log;
     private AutoRunner runner;
+    private String webViewError;
 
     private String uaMobile = "";
     private String uaDesktop = "";
@@ -101,9 +110,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         try {
+            // Layout has NO WebView tag. Missing system WebView used to crash here.
             setContentView(R.layout.activity_main);
             status = findViewById(R.id.txtStatus);
-            web = findViewById(R.id.web);
+            webHost = findViewById(R.id.webHost);
 
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -111,23 +121,20 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
             log = ErrorLog.get(this);
             log.header(this);
             log.log("ui", "onCreate begin");
-
-            // Paint something immediately so a later failure is not a blank screen.
             setStatus("در حال باز شدن…");
 
-            try {
-                setupWebView();
-            } catch (Throwable t) {
-                log.log("ui", "WebView setup failed", t);
-                setStatus("WebView بالا نیامد — جزئیات در گزارش خطا");
-                showCopyable("خطای WebView",
-                        "WebView داخل برنامه کرش کرد.\n\n" + t
-                                + "\n\nChrome سالم است، پس مشکل از خود ClassNoteBot / state ضبط است.\n"
-                                + "برنامه را Uninstall کنید، دوباره APK نسخه 2.2-crash-safe را نصب کنید.");
-            }
-
-            if (web != null) {
-                runner = new AutoRunner(web, cfg, log, this);
+            if (!createWebViewSafely()) {
+                // App still opens so the user can read the repair steps.
+                showWebViewMissingUi();
+            } else {
+                try {
+                    setupWebView();
+                    runner = new AutoRunner(web, cfg, log, this);
+                } catch (Throwable t) {
+                    log.log("ui", "WebView setup failed", t);
+                    webViewError = String.valueOf(t);
+                    showWebViewMissingUi();
+                }
             }
 
             try {
@@ -144,20 +151,21 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
             live = this;
 
-            String crash = readCrashFile();
-            if (crash != null && !crash.isEmpty()) {
-                setStatus("آخرین کرش ذخیره شد — دکمه گزارش خطا را بزنید");
-                log.log("ui", "previous crash file present");
+            if (web == null) {
+                setStatus("Android System WebView نصب/فعال نیست — برنامه باز شد ولی صفحه وب ندارد");
             } else {
-                setStatus("آماده | v2.2-crash-safe | API " + Build.VERSION.SDK_INT
-                        + " | ضبط داخلی: "
-                        + (Diagnostics.playbackCaptureSupported() ? "بله" : "خیر")
-                        + (Credentials.has(this) ? " | رمز ذخیره شده" : ""));
+                String crash = readCrashFile();
+                if (crash != null && !crash.isEmpty()) {
+                    setStatus("آخرین کرش ذخیره شد — دکمه گزارش خطا را بزنید");
+                } else {
+                    setStatus("آماده | v2.3-webview-safe | API " + Build.VERSION.SDK_INT
+                            + " | ضبط: "
+                            + (Diagnostics.playbackCaptureSupported() ? "بله" : "خیر")
+                            + (Credentials.has(this) ? " | رمز" : ""));
+                }
+                handleAutoIntent(getIntent());
             }
-
-            // Never auto-resume a broken capture path on cold start.
-            handleAutoIntent(getIntent());
-            log.log("ui", "onCreate ok");
+            log.log("ui", "onCreate ok web=" + (web != null));
         } catch (Throwable t) {
             try {
                 if (log != null) log.log("ui", "onCreate fatal", t);
@@ -168,6 +176,55 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    /**
+     * Builds the WebView in code. Returns false when the system provider is
+     * missing (the exact BlueStacks failure from the crash log).
+     */
+    private boolean createWebViewSafely() {
+        try {
+            web = new WebView(getApplicationContext());
+            web.setLayoutParams(new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            if (webHost != null) {
+                webHost.removeAllViews();
+                webHost.addView(web);
+            }
+            log.log("ui", "WebView created");
+            return true;
+        } catch (Throwable t) {
+            web = null;
+            webViewError = String.valueOf(t);
+            try {
+                if (log != null) log.log("ui", "WebView create failed", t);
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+    }
+
+    private void showWebViewMissingUi() {
+        if (webHost == null) return;
+        webHost.removeAllViews();
+        TextView msg = new TextView(this);
+        msg.setTextColor(Color.parseColor("#B71C1C"));
+        msg.setTextSize(14f);
+        msg.setPadding(24, 24, 24, 24);
+        msg.setGravity(Gravity.CENTER);
+        msg.setText(
+                "Android System WebView روی این BlueStacks خراب/حذف شده است.\n\n"
+                        + "خطا:\n" + (webViewError == null ? "No WebView installed" : webViewError)
+                        + "\n\nChrome ممکن است کار کند، ولی برنامه‌های دیگر به WebView سیستم نیاز دارند.\n\n"
+                        + "راه‌حل:\n"
+                        + "1) Settings → Apps → Android System WebView → Enable\n"
+                        + "2) یا از Play Store همان را Update/Install کن\n"
+                        + "3) بعد برنامه را دوباره باز کن\n\n"
+                        + "دکمه «تشخیص محیط» جزئیات بیشتری دارد.");
+        webHost.addView(msg, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
     @Override
@@ -230,7 +287,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     private void handleAutoIntent(Intent intent) {
         if (intent == null || !ACTION_AUTORUN.equals(intent.getAction())) return;
         if (runner == null || web == null) {
-            setStatus("برنامه هنوز آماده نیست — یک‌بار دستی باز کنید");
+            setStatus("WebView آماده نیست — اول Android System WebView را فعال کن");
             return;
         }
 
@@ -327,6 +384,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     }
 
     private void archiveDialog() {
+        if (web == null) {
+            setStatus("بدون WebView آرشیو کار نمی‌کند");
+            return;
+        }
         final JSONArray courses = cfg.array("courses");
         if (courses.length() == 0) {
             setStatus("هیچ درسی تعریف نشده — دکمهٔ ویرایش درس‌ها را بزنید");
@@ -400,7 +461,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     }
 
     private void runBatchRow() {
-        if (!batchRunning || runner == null) return;
+        if (!batchRunning || runner == null || web == null) return;
         batch.removeCallbacksAndMessages(null);
         String label = batchCourseTitle + "-جلسه" + (batchRow < 0 ? "آخر" : batchRow);
         runner.cancel();
@@ -577,7 +638,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     }
 
     private void loadWithUa(String url) {
-        if (web == null) return;
+        if (web == null) {
+            setStatus("بدون WebView نمی‌توان صفحه باز کرد");
+            return;
+        }
         String want = uaFor(url);
         if (!want.isEmpty() && !want.equals(web.getSettings().getUserAgentString())) {
             web.getSettings().setUserAgentString(want);
@@ -602,7 +666,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     }
 
     private void onCapturedCredentials(String user, String pass) {
-        if (pass == null || pass.isEmpty()) return;
+        if (pass == null || pass.isEmpty() || web == null) return;
         if (!isAuthHost(web.getUrl())) {
             log.log("login", "ignored a capture from an unexpected host");
             return;
@@ -629,6 +693,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     }
 
     private void autoLogin() {
+        if (web == null) return;
         loginTries++;
         lastLoginAt = System.currentTimeMillis();
         setStatus("ورود خودکار (تلاش " + loginTries + ")");
@@ -810,7 +875,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
     private void startAuto(boolean archiveMode) {
         if (runner == null || web == null) {
-            setStatus("WebView آماده نیست");
+            setStatus("WebView آماده نیست — Android System WebView را فعال کن");
             return;
         }
         Object[] slot = Scheduler.currentSlot(cfg);
@@ -938,7 +1003,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     }
 
     private void probeCurrentPage() {
-        if (web == null) return;
+        if (web == null) {
+            setStatus("بدون WebView چیزی برای probe نیست");
+            return;
+        }
         JSONArray clickable = cfg.array("selectors.clickable");
         JSONArray forbidden = cfg.array("selectors.forbiddenTexts");
         web.evaluateJavascript(Automation.probeMedia(), media -> {
@@ -959,7 +1027,11 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
 
     private void showDiagnostics() {
         String crash = readCrashFile();
-        String extra = "\n\nنسخه: 2.2-crash-safe"
+        String wv = Diagnostics.webViewVersion(this);
+        String extra = "\n\nنسخه: 2.3-webview-safe"
+                + "\nWebView package: " + wv
+                + "\nWebView ready: " + (web != null ? "بله" : "خیر")
+                + (webViewError == null ? "" : ("\nWebView error:\n" + webViewError))
                 + "\nفایل تنظیمات:\n" + cfg.externalFile
                 + "\nسرویس: " + (CaptureService.hasProjection() ? "اجازه فعال" : "بدون اجازه")
                 + "\nضبط: " + (CaptureService.isRecording() ? "بله" : "خیر")
@@ -1000,6 +1072,9 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         String crash = readCrashFile();
         File f = log.getFile();
         StringBuilder tail = new StringBuilder();
+        if (webViewError != null) {
+            tail.append("=== webview error ===\n").append(webViewError).append("\n\n");
+        }
         if (crash != null && !crash.isEmpty()) {
             tail.append("=== crash-last.txt ===\n").append(crash).append("\n");
         }
@@ -1026,7 +1101,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         final String text = tail.toString();
         new AlertDialog.Builder(this)
                 .setTitle("گزارش خطا")
-                .setMessage("آخرین کرش + ۴۰۰ خط لاگ آماده است.")
+                .setMessage("آخرین کرش + لاگ آماده است.")
                 .setPositiveButton("اشتراک", (d, w) -> {
                     Intent send = new Intent(Intent.ACTION_SEND);
                     send.setType("text/plain");
