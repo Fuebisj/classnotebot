@@ -20,10 +20,10 @@
       "The meeting has not yet started",
       "has not yet started",
       "meeting has not started",
-      "\u062f\u0631 \u0627\u0646\u062a\u0638\u0627\u0631 \u0645\u06cc\u0632\u0628\u0627\u0646",
-      "\u062f\u0631 \u0627\u0646\u062a\u0638\u0627\u0631 \u0627\u0633\u062a\u0627\u062f",
-      "\u062c\u0644\u0633\u0647 \u0647\u0646\u0648\u0632 \u0634\u0631\u0648\u0639 \u0646\u0634\u062f\u0647",
-      "\u06a9\u0644\u0627\u0633 \u0647\u0646\u0648\u0632 \u0634\u0631\u0648\u0639 \u0646\u0634\u062f\u0647"
+      "در انتظار میزبان",
+      "در انتظار استاد",
+      "جلسه هنوز شروع نشده",
+      "کلاس هنوز شروع نشده"
     ],
     "pollSeconds": 20,
     "reloadEverySeconds": 120,
@@ -37,17 +37,17 @@
       "input[type='submit']",
       "[role='button']"
     ],
-    "virtualClassTexts": ["\u06a9\u0644\u0627\u0633 \u0645\u062c\u0627\u0632\u06cc", "Adobe Connect", "\u0627\u062f\u0648\u0628\u06cc \u06a9\u0627\u0646\u06a9\u062a"],
-    "joinTexts": ["\u0648\u0631\u0648\u062f \u0628\u0647 \u06a9\u0644\u0627\u0633", "\u0648\u0631\u0648\u062f \u0628\u0647 \u062c\u0644\u0633\u0647", "Join"],
+    "virtualClassTexts": ["کلاس مجازی", "Adobe Connect", "ادوبی کانکت"],
+    "joinTexts": ["ورود به کلاس", "ورود به جلسه", "Join"],
     "archiveTexts": [
-      "\u062c\u0644\u0633\u0627\u062a \u0628\u0631\u06af\u0632\u0627\u0631 \u0634\u062f\u0647",
-      "\u062c\u0644\u0633\u0647 \u0628\u0631\u06af\u0632\u0627\u0631 \u0634\u062f\u0647",
-      "\u062c\u0644\u0633\u0627\u062a \u0636\u0628\u0637 \u0634\u062f\u0647",
+      "جلسات برگزار شده",
+      "جلسه برگزار شده",
+      "جلسات ضبط شده",
       "Recording",
       "Recordings"
     ],
-    "playTexts": ["\u067e\u062e\u0634", "\u0645\u0634\u0627\u0647\u062f\u0647", "\u0646\u0645\u0627\u06cc\u0634 \u0622\u0631\u0634\u06cc\u0648", "\u0622\u0631\u0634\u06cc\u0648", "Play", "View"],
-    "forbiddenTexts": ["\u062d\u0636\u0648\u0631 \u0648 \u063a\u06cc\u0627\u0628", "\u062d\u0636\u0648\u0631\u0648\u063a\u06cc\u0627\u0628", "Attendance"]
+    "playTexts": ["پخش", "مشاهده", "نمایش آرشیو", "آرشیو", "Play", "View"],
+    "forbiddenTexts": ["حضور و غیاب", "حضوروغیاب", "Attendance"]
   },
   "recording": {
     "mimeType": "audio/mp4a-latm",
@@ -61,16 +61,20 @@
     "hardLimitMinutes": 200,
     "silenceRmsThreshold": 15.0,
     "waitForHostMinutes": 45,
-    "discardIfNoAudio": true
+    "discardIfNoAudio": true,
+    "minFreeSpaceWarnMb": 1024,
+    "minFreeSpaceStopMb": 300,
+    "watchdogSeconds": 60,
+    "watchdogStallChecks": 3
   },
   "courses": [
     {
       "id": "history-culture",
-      "title": "\u062a\u0627\u0631\u06cc\u062e \u0641\u0631\u0647\u0646\u06af \u0648 \u062a\u0645\u062f\u0646 \u0627\u0633\u0644\u0627\u0645 \u0648 \u0627\u06cc\u0631\u0627\u0646",
+      "title": "تاریخ فرهنگ و تمدن اسلام و ایران",
       "aliases": [
-        "\u062a\u0627\u0631\u06cc\u062e \u0641\u0631\u0647\u0646\u06af \u0648 \u062a\u0645\u062f\u0646 \u0627\u0633\u0644\u0627\u0645 \u0648 \u0627\u06cc\u0631\u0627\u0646",
-        "\u062a\u0627\u0631\u06cc\u062e \u0641\u0631\u0647\u0646\u06af \u0648 \u062a\u0645\u062f\u0646",
-        "\u0641\u0631\u0647\u0646\u06af \u0648 \u062a\u0645\u062f\u0646 \u0627\u0633\u0644\u0627\u0645"
+        "تاریخ فرهنگ و تمدن اسلام و ایران",
+        "تاریخ فرهنگ و تمدن",
+        "فرهنگ و تمدن اسلام"
       ],
       "schedule": [
         { "day": "MONDAY", "start": "14:00", "end": "16:00" },
@@ -80,25 +84,24 @@
     },
     {
       "id": "quran-tafsir",
-      "title": "\u062a\u0641\u0633\u06cc\u0631 \u0645\u0648\u0636\u0648\u0639\u06cc \u0642\u0631\u0622\u0646",
-      "aliases": ["\u062a\u0641\u0633\u06cc\u0631 \u0645\u0648\u0636\u0648\u0639\u06cc \u0642\u0631\u0622\u0646"],
+      "title": "تفسیر موضوعی قرآن",
+      "aliases": ["تفسیر موضوعی قرآن", "تفسیر موضوعی"],
       "schedule": [
         { "day": "SATURDAY", "start": "10:00", "end": "12:00" },
+        { "day": "MONDAY", "start": "08:00", "end": "10:00" },
         { "day": "MONDAY", "start": "10:00", "end": "12:00" }
       ]
     },
     {
       "id": "education-sociology",
-      "title": "\u062c\u0627\u0645\u0639\u0647\u200c\u0634\u0646\u0627\u0633\u06cc \u0622\u0645\u0648\u0632\u0634\u200c\u0648\u067e\u0631\u0648\u0631\u0634",
+      "title": "جامعه‌شناسی آموزش‌وپرورش",
       "aliases": [
-        "\u062c\u0627\u0645\u0639\u0647\u200c\u0634\u0646\u0627\u0633\u06cc \u0622\u0645\u0648\u0632\u0634\u200c\u0648\u067e\u0631\u0648\u0631\u0634",
-        "\u062c\u0627\u0645\u0639\u0647 \u0634\u0646\u0627\u0633\u06cc \u0622\u0645\u0648\u0632\u0634 \u0648 \u067e\u0631\u0648\u0631\u0634",
-        "\u062c\u0627\u0645\u0639\u0647\u200c\u0634\u0646\u0627\u0633\u06cc \u0622\u0645\u0648\u0632\u0634 \u0648 \u067e\u0631\u0648\u0631\u0634"
+        "جامعه‌شناسی آموزش‌وپرورش",
+        "جامعه شناسی آموزش و پرورش",
+        "جامعه‌شناسی آموزش و پرورش"
       ],
       "schedule": [
-        { "day": "SATURDAY", "start": "16:00", "end": "18:00" },
-        { "day": "SATURDAY", "start": "18:00", "end": "20:00" },
-        { "day": "THURSDAY", "start": "18:00", "end": "19:00" }
+        { "day": "SATURDAY", "start": "17:00", "end": "19:00" }
       ]
     }
   ]
