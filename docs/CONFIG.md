@@ -1,39 +1,139 @@
-# مرجع تنطیمات (`config.json`)
+# مرجع کامل تنطیمات (`config.json`)
 
-## اولویت منابع تنطیمات
-
-```
-۱) Android/data/ir.classnotebot/files/config.json     ← اگر وجود داشته باشد، برنده است
-۲) app/src/main/assets/config.json                    ← پیش‌فرض داخل APK
-```
-
-> ⚠️ مهم‌ترین نکتهٔ عملیاتی پروژه: اگر فایل خارجی وجود داشته باشد، برنامهٔ هفتگیِ جدیدی که در مخزن push می‌کنید **هیچ اثری ندارد**. سه راه حل:
->
-> ```bash
-> # راه ۱: حذف config خارجی تا asset داخل APK ملاک شود
-> "C:\Program Files\BlueStacks_nxt\HD-Adb.exe" shell rm /sdcard/Android/data/ir.classnotebot/files/config.json
-> ```
-> راه ۲: در خود برنامه از «ویرایش درس‌ها» (`ScheduleEditorActivity`) ساعت‌ها را دوباره وارد کنید.
-> راه ۳: فایل خارجی را با `adb push` با نسخهٔ جدید رونویسی کنید.
+این سند با محتوای واقعی `app/src/main/assets/config.json` در نسخهٔ **2.4-stable** تطبیق داده شده است.
 
 ---
 
-## کلیدهای بخش `recording`
+## چرخهٔ عمر فایل تنطیمات
+
+رفتار دقیق `AppConfig.load()`:
+
+```
+اجرای اول پس از نصب تازه:
+   Android/data/ir.classnotebot/files/config.json وجود ندارد
+      └─ asset داخل APK عیناً به همان مسیر کپی می‌شود
+
+اجراهای بعدی:
+   فایل خارجی وجود دارد
+      └─ فقط فایل خارجی خوانده می‌شود؛ asset کاملاً نادیده گرفته می‌شود
+
+در صورت خراب بودن JSON خارجی:
+   └─ لاگ با تگ config ثبت می‌شود و موقتاً asset در حافظه خوانده می‌شود
+      (فایل خارجی خراب خودبه‌خود ترمیم نمی‌شود)
+```
+
+**پیامد عملی:** تغییر برنامهٔ هفتگی در مخزن روی دستگاهی که قبلاً برنامه رویش اجرا شده، **به تنهایی کافی نیست**. سه راه اعمال:
+
+```bat
+set ADB="C:\Program Files\BlueStacks_nxt\HD-Adb.exe"
+
+:: راه ۱ — حذف فایل خارجی؛ اجرای بعدی asset جدید را کپی می‌کند
+%ADB% shell rm /sdcard/Android/data/ir.classnotebot/files/config.json
+%ADB% shell am force-stop ir.classnotebot
+
+:: راه ۲ — بازرسی وضعیت فعلی
+%ADB% shell cat /sdcard/Android/data/ir.classnotebot/files/config.json
+```
+
+راه ۳: در خود برنامه از «ویرایش درس‌ها» (`ScheduleEditorActivity`) ساعت‌ها را وارد کنید؛ خروجی در همین فایل خارجی نوشته می‌شود.
+
+> نصب روی یک instance تازه هم معادل راه ۱ است، چون دادهٔ برنامه خالی است و asset تازه کپی می‌شود.
+
+### خواندن فایل در ویندوز
+
+`cat` در `cmd` متن فارسی را به‌صورت ناخوانا (`╤¬╢°╢┐`…) نشان می‌دهد. این **خرابی فایل نیست**، فقط code page کنسول است. برای دیدن صحیح:
+
+```bat
+chcp 65001
+%ADB% pull /sdcard/Android/data/ir.classnotebot/files/config.json .
+notepad config.json
+```
+
+---
+
+## بخش‌های سطح بالا
 
 | کلید | مقدار فعلی | توضیح |
 | --- | --- | --- |
+| `timezone` | `"Asia/Tehran"` | مبنای محاسبهٔ ساعت کلاس‌ها |
+| `userAgent` | Chrome 124 موبایل (Pixel 5 / Android 11) | UA پیش‌فرض WebView |
+| `desktopUserAgent` | Chrome 124 دسکتاپ (Win64) | UA جایگزین برای میزبان‌های خاص |
+| `desktopUaHosts` | `["vc3.cfu.ac.ir"]` | میزبان‌هایی که UA دسکتاپ می‌گیرند (Adobe Connect روی موبایل محدود می‌شود) |
+| `captureOwnUidOnly` | `false` | نسخهٔ سطح بالای همین کلید در `recording` هم وجود دارد |
+
+---
+
+## `urls`
+
+| کلید | مقدار | کاربرد |
+| --- | --- | --- |
+| `sso` | `https://sso.cfu.ac.ir/servicedesk` | نقطهٔ شروع ورود |
+| `authHost` | `auth.cfu.ac.ir` | تشخیص صفحهٔ احراز هویت |
+| `lms` | `https://lms3.cfu.ac.ir/my/courses.php` | فهرست درس‌ها |
+| `adobeActivityContains` | `/mod/adobeconnect/view.php` | شناسایی لینک کلاس مجازی در مودل |
+| `adobeHost` | `vc3.cfu.ac.ir` | میزبان Adobe Connect |
+
+---
+
+## `archive`
+
+| کلید | مقدار | توضیح |
+| --- | --- | --- |
+| `rowIndex` | `-1` | کدام ردیف آرشیو انتخاب شود. `-1` یعنی آخرین/جدیدترین جلسه |
+
+---
+
+## `waitRoom` — اتاق انتظار
+
+| کلید | مقدار | توضیح |
+| --- | --- | --- |
+| `texts` | ۸ عبارت | عباراتی که معنایشان «مدرس نیامده» است |
+| `pollSeconds` | `20` | فاصلهٔ بررسی ورود مدرس |
+| `reloadEverySeconds` | `120` | هر ۲ دقیقه ریفرش صفحه |
+| `maxWaitMinutes` | `45` | سقف انتظار |
+
+عبارات فعلی:
+
+```
+انگلیسی: Waiting for Host · The meeting has not yet started ·
+         has not yet started · meeting has not started
+فارسی:  در انتظار میزبان · در انتظار استاد ·
+         جلسه هنوز شروع نشده · کلاس هنوز شروع نشده
+```
+
+---
+
+## `selectors` — تشخیص عناصر صفحه
+
+| کلید | مقادیر فعلی |
+| --- | --- |
+| `clickable` | `a` · `button` · `input[type='button']` · `input[type='submit']` · `[role='button']` |
+| `virtualClassTexts` | کلاس مجازی · Adobe Connect · ادوبی کانکت |
+| `joinTexts` | ورود به کلاس · ورود به جلسه · Join |
+| `archiveTexts` | جلسات برگزار شده · جلسه برگزار شده · جلسات ضبط شده · Recording · Recordings |
+| `playTexts` | پخش · مشاهده · نمایش آرشیو · آرشیو · Play · View |
+| `forbiddenTexts` | حضور و غیاب · حضوروغیاب · Attendance |
+
+`forbiddenTexts` یک محافط مهم است: برنامه روی لینک‌های حضور و غیاب کلیک نمی‌کند. متن‌ها قبل از مقایسه با `TextNormalizer` نرمال می‌شوند، پس تفاوت ی/ک عربی و فارسی و نیم‌فاصله مشکلی ایجاد نمی‌کند.
+
+---
+
+## `recording`
+
+| کلید | مقدار فعلی | توضیح |
+| --- | --- | --- |
+| `mimeType` | `"audio/mp4a-latm"` | کدک AAC-LC برای `MediaCodec` |
 | `sampleRate` | `48000` | نرخ نمونه‌برداری (Hz) |
 | `channels` | `1` | مونو؛ برای سخنرانی کافی و نصف حجم |
-| `bitrate` | `64000` | بیت‌ریت AAC (حدود ۲۹ MB برای یک جلسهٔ ۱ ساعته) |
-| `captureOwnUidOnly` | `false` | اگر `true` شود فقط صدای خود برنامه ضبط می‌شود |
-| `silenceRmsThreshold` | `15.0` | آستانهٔ RMS برای تشخیص سکوت |
-| `silenceDetectionStartAfterMinutes` | `15` | تا این دقیقه سکوت باعث توقف نمی‌شود |
-| `silenceStopMinutes` | `5` | پنج دقیقه سکوت پیوسته → پایان جلسه |
+| `bitrate` | `64000` | حدود ۲۹ MB برای یک جلسهٔ ۱ ساعته |
+| `outputFolder` | `"Music/ClassNoteBot"` | پوشهٔ مقصد در MediaStore |
 | `endToleranceMinutes` | `20` | تا ۲۰ دقیقه بعد از ساعت پایان رسمی ادامه می‌دهد |
+| `silenceStopMinutes` | `5` | ۵ دقیقه سکوت پیوسته → پایان جلسه |
+| `silenceDetectionStartAfterMinutes` | `15` | تا این دقیقه سکوت باعث توقف نمی‌شود |
 | `hardLimitMinutes` | `200` | سقف مطلق یک فایل؛ **rollover خودکار وجود ندارد** |
+| `silenceRmsThreshold` | `15.0` | آستانهٔ RMS برای تشخیص سکوت |
 | `waitForHostMinutes` | `45` | حداکثر انتظار برای ورود مدرس |
 | `discardIfNoAudio` | `true` | اگر هیچ صدایی نبود، فایل دور ریخته می‌شود |
-| `outputFolder` | `"Music/ClassNoteBot"` | پوشهٔ مقصد در MediaStore |
 
 ### کلیدهای جدید نسخهٔ 2.4 (watchdog و فضای دیسک)
 
@@ -46,24 +146,28 @@
 
 ---
 
-## ساختار یک درس
+## `courses` — ساختار یک درس
 
 ```json
 {
   "id": "quran-tafsir",
   "title": "تفسیر موضوعی قرآن",
-  "aliases": ["تفسیر موضوعی", "تفسیر"],
-  "slots": [
+  "aliases": ["تفسیر موضوعی قرآن", "تفسیر موضوعی"],
+  "schedule": [
     { "day": "SATURDAY", "start": "10:00", "end": "12:00" },
     { "day": "MONDAY",   "start": "08:00", "end": "10:00" }
   ]
 }
 ```
 
-- `id` کلید پایدار درس است و در نام فایل خروجی و debounce آلارم استفاده می‌شود. **تغییرش ندهید.**
-- `aliases` برای تطبیق نام درس در فهرست سامانه است؛ متن قبل از مقایسه با `TextNormalizer` نرمال می‌شود (ی/ک، اعداد، فاصله‌ها).
-- `day` فقط این مقادیر: `SATURDAY` `SUNDAY` `MONDAY` `TUESDAY` `WEDNESDAY` `THURSDAY` `FRIDAY`.
-- `start` و `end` فرمت ۲۴ ساعته، محلی.
+| کلید | قاعده |
+| --- | --- |
+| `id` | کلید پایدار درس. در نام فایل خروجی و debounce آلارم استفاده می‌شود. **تغییرش ندهید.** |
+| `title` | عنوان نمایشی و مبنای نام فایل |
+| `aliases` | عبارات تطبیق در فهرست سامانه. هر چه بیشتر، مقاومت بیشتر در برابر تغییر عنوان در LMS |
+| **`schedule`** | آرایهٔ بازه‌های هفتگی. **نام کلید دقیقاً `schedule` است، نه `slots`.** |
+| `day` | فقط این مقادیر: `SATURDAY` `SUNDAY` `MONDAY` `TUESDAY` `WEDNESDAY` `THURSDAY` `FRIDAY` |
+| `start` / `end` | فرمت ۲۴ ساعته، محلی، مطابق `timezone` |
 
 ---
 
@@ -79,7 +183,9 @@
 | تاریخ فرهنگ و تمدن اسلام و ایران | `history-culture` | دوشنبه | 16:00–18:00 |
 | تاریخ فرهنگ و تمدن اسلام و ایران | `history-culture` | دوشنبه | 18:00–20:00 |
 
-جمعاً **۷ جلسه در هفته**.
+جمعاً **۷ جلسه در هفته** → در لاگ باید ببینید: `[scheduler] scheduled 7 weekly alarms`
+
+دوشنبه سنگین‌ترین روز است: پنج جلسهٔ پشت سر هم از ۰۸:۰۰ تا ۲۰:۰۰ بدون هیچ فاصله‌ای. این دقیقاً سناریویی است که محافط roll نرم و قفل تک‌ضبطی نسخهٔ 2.4 برایش طراحی شده‌اند.
 
 ### تغییرات نسبت به نسخهٔ 2.3
 
@@ -100,3 +206,13 @@
 | `MIN_AHEAD_MS` | `30000` | آلارم کمتر از ۳۰ ثانیه بعد، به هفتهٔ بعد موکول می‌شود |
 | `WEEK_MS` | ۷ روز | تکرار هفتگی |
 | `req` | از `1000` | شمارشگر requestCode آلارم‌ها |
+
+---
+
+## ویرایش ایمن فایل تنطیمات
+
+1. فایل باید **UTF-8 بدون BOM** ذخیره شود.
+2. JSON باید معتبر باشد؛ در صورت خرابی، برنامه موقتاً asset را می‌خواند ولی فایل خراب روی دیسک می‌ماند.
+3. مقادیر عددی را در گیومه نگذارید.
+4. بعد از ویرایش دستی، برنامه را force-stop کنید تا دوباره خوانده شود.
+5. حین ضبط فایل را دستکاری نکنید؛ بازسازی آلارم تا پایان ضبط به تعویق می‌افتد.
