@@ -28,6 +28,11 @@ import java.util.TimeZone;
  * passed. AlarmManager delivers a past alarm immediately, so the class kept
  * restarting itself. Every alarm time is therefore now forced into the future
  * before it is registered.
+ *
+ * v2.4: the table is never rebuilt while a recording is running. Editing the
+ * class times mid-class used to re-register alarms that fired into the live
+ * capture session and killed it. Such a request is now remembered and applied
+ * as soon as the file has been closed.
  */
 public class Scheduler {
 
@@ -43,8 +48,43 @@ public class Scheduler {
     /** An alarm must be at least this far ahead to be worth registering. */
     private static final long MIN_AHEAD_MS = 30000;
 
+    /** Set when a rebuild was asked for while a recording was in progress. */
+    private static volatile boolean pendingRebuild = false;
+
     /** Rebuilds every weekly alarm. Returns a human readable summary. */
     public static String schedule(Context ctx, AppConfig cfg) {
+        if (CaptureService.isBusy()) {
+            pendingRebuild = true;
+            try {
+                ErrorLog.get(ctx).log("scheduler",
+                        "recording in progress, alarm rebuild deferred");
+            } catch (Throwable ignored) {
+            }
+            return "\u0636\u0628\u0637 \u062f\u0631 \u062c\u0631\u06cc\u0627\u0646 \u0627\u0633\u062a \u2014 \u0632\u0645\u0627\u0646\u200c\u0628\u0646\u062f\u06cc \u062c\u062f\u06cc\u062f \u0628\u0639\u062f \u0627\u0632 \u067e\u0627\u06cc\u0627\u0646 \u0636\u0628\u0637 \u0627\u0639\u0645\u0627\u0644 \u0645\u06cc\u200c\u0634\u0648\u062f";
+        }
+        return build(ctx, cfg);
+    }
+
+    /** Applies a rebuild that was postponed because a class was being recorded. */
+    public static void flushPending(Context ctx) {
+        if (!pendingRebuild) return;
+        pendingRebuild = false;
+        try {
+            build(ctx, AppConfig.load(ctx));
+            ErrorLog.get(ctx).log("scheduler", "deferred alarm rebuild applied");
+        } catch (Throwable t) {
+            try {
+                ErrorLog.get(ctx).log("scheduler", "deferred alarm rebuild failed", t);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static boolean hasPendingRebuild() {
+        return pendingRebuild;
+    }
+
+    private static String build(Context ctx, AppConfig cfg) {
         AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
         TimeZone tz = TimeZone.getTimeZone(cfg.str("timezone", "Asia/Tehran"));
         JSONArray courses = cfg.array("courses");
@@ -112,8 +152,8 @@ public class Scheduler {
 
         log.log("scheduler", "scheduled " + count + " weekly alarms");
         return count == 0
-                ? "هیچ برنامه‌ای در config.json پیدا نشد"
-                : ("تعداد کلاس‌های زمان‌بندی‌شده: " + count + "\n\n" + sb);
+                ? "\u0647\u06cc\u0686 \u0628\u0631\u0646\u0627\u0645\u0647\u200c\u0627\u06cc \u062f\u0631 config.json \u067e\u06cc\u062f\u0627 \u0646\u0634\u062f"
+                : ("\u062a\u0639\u062f\u0627\u062f \u06a9\u0644\u0627\u0633\u200c\u0647\u0627\u06cc \u0632\u0645\u0627\u0646\u200c\u0628\u0646\u062f\u06cc\u200c\u0634\u062f\u0647: " + count + "\n\n" + sb);
     }
 
     /**

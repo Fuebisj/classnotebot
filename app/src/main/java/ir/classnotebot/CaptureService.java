@@ -18,8 +18,10 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.MediaStore;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -28,12 +30,28 @@ import java.util.Locale;
 /**
  * Holds the MediaProjection session and owns the recorder.
  *
- * IMPORTANT for BlueStacks stability:
- * After a hard crash during capture, Android used to restart this service with
- * START_STICKY and a null intent. That recreated a broken capture session and
- * could kill the whole process the moment the user opened the app again.
- * Now a null/unknown restart only posts a quiet notification and stops; it does
- * not try to rebuild MediaProjection or the recorder by itself.
+ * Why this file is so defensive (BlueStacks, v2.4):
+ *
+ * A 30 minute class died at minute ~20 and afterwards the whole app refused to
+ * start. Two user actions caused it:
+ *   1. The recording consent was granted twice. The second consent replaced the
+ *      live MediaProjection while the recorder was still bound to the old one,
+ *      so the capture pipeline was writing into a dead session.
+ *   2. The class times were edited, which rebuilt every weekly alarm. One of
+ *      the rebuilt alarms fired in the middle of the running recording and
+ *      asked for a brand new capture, killing the one in progress and leaving
+ *      an unfinalised .m4a behind.
+ *
+ * The rules now are:
+ *   - Only one capture session may exist. A second consent is ignored while a
+ *     session is alive.
+ *   - Only one recording may exist. A duplicate start is ignored; a start for a
+ *     genuinely different class waits for the current file to be closed first.
+ *   - stop() can only run once (finishing flag) and always finalises the file.
+ *   - A watchdog checks every minute that the file is still growing and that
+ *     there is free space, and closes the file safely instead of crashing.
+ *   - A state file records that a session is open, so the next launch can clean
+ *     up whatever a hard kill left behind.
  */
 public class CaptureService extends Service {
 
@@ -52,6 +70,12 @@ public class CaptureService extends Service {
     private static final String CHANNEL_ID = "classnotebot";
     private static final int NOTIF_ID = 1001;
 
+    /** Hard ceiling for the graceful shutdown of a recorder. */
+    private static final long FINISH_TIMEOUT_MS = 20000;
+
+    /** Small pause between closing one file and opening the next one. */
+    private static final long ROLL_GAP_MS = 1500;
+
     private static CaptureService instance;
 
     private MediaProjection projection;
@@ -63,7 +87,7 @@ public class CaptureService extends Service {
 
     private final Handler main = new Handler(Looper.getMainLooper());
 
-    private volatile String statusLine = "سرویس فعال است";
+    private volatile String statusLine = "\u0633\u0631\u0648\u06cc\u0633 \u0641\u0639\u0627\u0644 \u0627\u0633\u062a";
     private volatile long lastLoudMs = 0;
     private volatile long startedAtMs = 0;
     private volatile long endAtMs = 0;
@@ -72,7 +96,19 @@ public class CaptureService extends Service {
 
     private volatile boolean discardOnFinish = false;
     private volatile boolean restartAfterFinish = false;
-    private volatile String lastLabel = "کلاس";
+    private volatile boolean finishing = false;
+    private volatile String lastLabel = "\u06a9\u0644\u0627\u0633";
+
+    private volatile String pendingLabel = null;
+    private volatile long pendingEndMs = 0;
+
+    private volatile File activeFile;
+    private long lastSizeSeen = -1;
+    private int stalledChecks = 0;
+    private long watchdogMs = 60000;
+    private int watchdogStallLimit = 3;
+    private long lowSpaceStopBytes = 300L * 1024 * 1024;
+    private long lowSpaceWarnBytes = 1024L * 1024 * 1024;
 
     public interface StatusListener {
         void onStatus(String text);
@@ -96,6 +132,16 @@ public class CaptureService extends Service {
         return instance != null && instance.recorder != null && instance.recorder.isRunning();
     }
 
+    /**
+     * True while a recording is running OR while its file is still being
+     * closed. Nothing may touch the pipeline in that window.
+     */
+    public static boolean isBusy() {
+        return instance != null
+                && ((instance.recorder != null && instance.recorder.isRunning())
+                || instance.finishing);
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -104,9 +150,22 @@ public class CaptureService extends Service {
             cfg = AppConfig.load(this);
             log = ErrorLog.get(this);
             createChannel();
+            readTuning();
             log.log("service", "onCreate");
+            recoverAfterCrash();
+            cleanupBrokenFiles();
         } catch (Throwable t) {
             LogFallback(t);
+        }
+    }
+
+    private void readTuning() {
+        try {
+            watchdogMs = Math.max(20, cfg.integer("recording.watchdogSeconds", 60)) * 1000L;
+            watchdogStallLimit = Math.max(2, cfg.integer("recording.watchdogStallChecks", 3));
+            lowSpaceStopBytes = Math.max(50, cfg.integer("recording.minFreeSpaceStopMb", 300)) * 1024L * 1024L;
+            lowSpaceWarnBytes = Math.max(100, cfg.integer("recording.minFreeSpaceWarnMb", 1024)) * 1024L * 1024L;
+        } catch (Throwable ignored) {
         }
     }
 
@@ -139,7 +198,7 @@ public class CaptureService extends Service {
                 if (log != null) log.log("service", "restarted with null intent, staying idle");
             } catch (Throwable ignored) {
             }
-            push("سرویس بعد از قطع شدن بالا آمد — برنامه را باز کنید و فعال‌سازی ضبط را بزنید");
+            push("\u0633\u0631\u0648\u06cc\u0633 \u0628\u0639\u062f \u0627\u0632 \u0642\u0637\u0639 \u0634\u062f\u0646 \u0628\u0627\u0644\u0627 \u0622\u0645\u062f \u2014 \u0628\u0631\u0646\u0627\u0645\u0647 \u0631\u0627 \u0628\u0627\u0632 \u06a9\u0646\u06cc\u062f \u0648 \u0641\u0639\u0627\u0644\u200c\u0633\u0627\u0632\u06cc \u0636\u0628\u0637 \u0631\u0627 \u0628\u0632\u0646\u06cc\u062f");
             return START_NOT_STICKY;
         }
 
@@ -155,12 +214,12 @@ public class CaptureService extends Service {
             } else if (ACTION_STOP.equals(action)) {
                 stopRecording();
             } else if (ACTION_STOP_DISCARD.equals(action)) {
-                if (isRecording()) {
+                if (isBusy()) {
                     discardOnFinish = true;
                     if (log != null) log.log("recorder", "user asked to discard the current recording");
                     stopRecording();
                 } else {
-                    push("ضبطی در جریان نیست");
+                    push("\u0636\u0628\u0637\u06cc \u062f\u0631 \u062c\u0631\u06cc\u0627\u0646 \u0646\u06cc\u0633\u062a");
                 }
             } else if (ACTION_RESTART.equals(action)) {
                 rollOver(intent.getStringExtra(EXTRA_LABEL),
@@ -178,54 +237,47 @@ public class CaptureService extends Service {
                 if (log != null) log.log("service", "onStartCommand failed: " + action, t);
             } catch (Throwable ignored) {
             }
-            push("خطا: " + t.getMessage());
+            push("\u062e\u0637\u0627: " + t.getMessage());
             return START_NOT_STICKY;
         }
 
         // Keep sticky only while we actually hold a live projection/recording.
-        return (projection != null || isRecording()) ? START_STICKY : START_NOT_STICKY;
+        return (projection != null || isBusy()) ? START_STICKY : START_NOT_STICKY;
     }
 
     private void rollOver(String label, long endMillis, boolean drop) throws Exception {
-        if (label != null && !label.isEmpty()) lastLabel = label;
-        if (endMillis > 0) endAtMs = endMillis;
+        String wanted = (label != null && !label.isEmpty()) ? label : lastLabel;
 
-        if (isRecording()) {
+        if (isBusy()) {
+            pendingLabel = wanted;
+            pendingEndMs = endMillis;
             discardOnFinish = drop;
             restartAfterFinish = true;
-            if (log != null) log.log("recorder", "rolling over, dropOld=" + drop + " newLabel=" + lastLabel);
+            if (log != null) log.log("recorder", "rolling over, dropOld=" + drop + " newLabel=" + wanted);
             push(drop
-                    ? "بخش قبلی حذف شد — ضبط تازه از این لحظه"
-                    : "جلسهٔ قبلی ذخیره شد — ضبط جلسهٔ بعدی شروع شد");
+                    ? "\u0628\u062e\u0634 \u0642\u0628\u0644\u06cc \u062d\u0630\u0641 \u0634\u062f \u2014 \u0636\u0628\u0637 \u062a\u0627\u0632\u0647 \u0627\u0632 \u0627\u06cc\u0646 \u0644\u062d\u0638\u0647"
+                    : "\u062c\u0644\u0633\u0647\u0654 \u0642\u0628\u0644\u06cc \u0630\u062e\u06cc\u0631\u0647 \u0634\u062f \u2014 \u0636\u0628\u0637 \u062c\u0644\u0633\u0647\u0654 \u0628\u0639\u062f\u06cc \u0634\u0631\u0648\u0639 \u0645\u06cc\u200c\u0634\u0648\u062f");
             stopRecording();
         } else {
-            startRecording(lastLabel, endAtMs);
+            startRecording(wanted, endMillis > 0 ? endMillis : endAtMs);
         }
     }
 
     private void initProjection(int resultCode, Intent data) {
-        if (projection != null && isRecording()) {
-            if (log != null) log.log("projection", "consent granted again while recording, keeping the live session");
-            push("ضبط در جریان است — اجازهٔ قبلی همچنان معتبر است");
+        // Consent lock: one live session at a time. Granting the permission a
+        // second time used to swap the projection under a running recorder and
+        // take the whole process down with it.
+        if (projection != null) {
+            if (log != null) log.log("projection",
+                    "consent granted again while a live session exists, keeping the old one");
+            push(isBusy()
+                    ? "\u0636\u0628\u0637 \u062f\u0631 \u062c\u0631\u06cc\u0627\u0646 \u0627\u0633\u062a \u2014 \u0627\u062c\u0627\u0632\u0647\u0654 \u0642\u0628\u0644\u06cc \u0647\u0645\u0686\u0646\u0627\u0646 \u0645\u0639\u062a\u0628\u0631 \u0627\u0633\u062a"
+                    : "\u0627\u062c\u0627\u0632\u0647\u0654 \u0636\u0628\u0637 \u0627\u0632 \u0642\u0628\u0644 \u0641\u0639\u0627\u0644 \u0627\u0633\u062a \u2014 \u0646\u06cc\u0627\u0632\u06cc \u0628\u0647 \u062a\u0623\u06cc\u06cc\u062f \u062f\u0648\u0628\u0627\u0631\u0647 \u0646\u06cc\u0633\u062a");
             return;
         }
 
-        if (projection != null) {
-            try {
-                if (projectionCallback != null) projection.unregisterCallback(projectionCallback);
-            } catch (Throwable ignored) {
-            }
-            try {
-                projection.stop();
-            } catch (Throwable ignored) {
-            }
-            projection = null;
-            projectionCallback = null;
-            if (log != null) log.log("projection", "previous projection released before the new one");
-        }
-
         if (data == null) {
-            push("اجازهٔ ضبط گرفته نشد");
+            push("\u0627\u062c\u0627\u0632\u0647\u0654 \u0636\u0628\u0637 \u06af\u0631\u0641\u062a\u0647 \u0646\u0634\u062f");
             if (log != null) log.log("projection", "result data was null");
             return;
         }
@@ -236,12 +288,12 @@ public class CaptureService extends Service {
         try {
             p = mgr.getMediaProjection(resultCode, data);
         } catch (Throwable t) {
-            push("اجازهٔ ضبط گرفته نشد");
+            push("\u0627\u062c\u0627\u0632\u0647\u0654 \u0636\u0628\u0637 \u06af\u0631\u0641\u062a\u0647 \u0646\u0634\u062f");
             if (log != null) log.log("projection", "getMediaProjection threw", t);
             return;
         }
         if (p == null) {
-            push("اجازهٔ ضبط گرفته نشد");
+            push("\u0627\u062c\u0627\u0632\u0647\u0654 \u0636\u0628\u0637 \u06af\u0631\u0641\u062a\u0647 \u0646\u0634\u062f");
             if (log != null) log.log("projection", "getMediaProjection returned null");
             return;
         }
@@ -259,7 +311,7 @@ public class CaptureService extends Service {
                 projection = null;
                 projectionCallback = null;
                 stopRecording();
-                push("برای ادامهٔ ضبط خودکار، اجازهٔ ضبط صدا را دوباره تأیید کنید.");
+                push("\u0628\u0631\u0627\u06cc \u0627\u062f\u0627\u0645\u0647\u0654 \u0636\u0628\u0637 \u062e\u0648\u062f\u06a9\u0627\u0631\u060c \u0627\u062c\u0627\u0632\u0647\u0654 \u0636\u0628\u0637 \u0635\u062f\u0627 \u0631\u0627 \u062f\u0648\u0628\u0627\u0631\u0647 \u062a\u0623\u06cc\u06cc\u062f \u06a9\u0646\u06cc\u062f.");
             }
         };
         try {
@@ -269,16 +321,34 @@ public class CaptureService extends Service {
         }
 
         if (log != null) log.log("projection", "MediaProjection acquired");
-        push("اجازهٔ ضبط فعال است — آمادهٔ ضبط");
+        push("\u0627\u062c\u0627\u0632\u0647\u0654 \u0636\u0628\u0637 \u0641\u0639\u0627\u0644 \u0627\u0633\u062a \u2014 \u0622\u0645\u0627\u062f\u0647\u0654 \u0636\u0628\u0637");
     }
 
     private void startRecording(String label, long endMillis) throws Exception {
         if (projection == null) {
-            push("ابتدا دکمهٔ فعال‌سازی ضبط را بزنید");
+            push("\u0627\u0628\u062a\u062f\u0627 \u062f\u06a9\u0645\u0647\u0654 \u0641\u0639\u0627\u0644\u200c\u0633\u0627\u0632\u06cc \u0636\u0628\u0637 \u0631\u0627 \u0628\u0632\u0646\u06cc\u062f");
             return;
         }
-        if (recorder != null && recorder.isRunning()) {
-            push("ضبط از قبل در جریان است");
+
+        // Single recording lock.
+        if (isBusy()) {
+            boolean sameClass = (label == null || label.isEmpty() || label.equals(lastLabel));
+            boolean currentIsOver = endAtMs > 0 && System.currentTimeMillis() > endAtMs;
+            if (sameClass && !currentIsOver) {
+                if (log != null) log.log("recorder", "duplicate start ignored, recording already running");
+                push("\u0636\u0628\u0637 \u0627\u0632 \u0642\u0628\u0644 \u062f\u0631 \u062c\u0631\u06cc\u0627\u0646 \u0627\u0633\u062a");
+                return;
+            }
+            // A genuinely different class: close the current file first and let
+            // onFinished start the next one. Never kill a live session.
+            if (log != null) log.log("recorder",
+                    "start requested for a different class while busy, queued after a safe finish");
+            pendingLabel = (label == null || label.isEmpty()) ? lastLabel : label;
+            pendingEndMs = endMillis;
+            discardOnFinish = false;
+            restartAfterFinish = true;
+            push("\u062c\u0644\u0633\u0647\u0654 \u0642\u0628\u0644\u06cc \u062f\u0631 \u062d\u0627\u0644 \u0628\u0633\u062a\u0647 \u0634\u062f\u0646 \u0627\u0633\u062a \u2014 \u0636\u0628\u0637 \u0628\u0639\u062f\u06cc \u062e\u0648\u062f\u06a9\u0627\u0631 \u0634\u0631\u0648\u0639 \u0645\u06cc\u200c\u0634\u0648\u062f");
+            stopRecording();
             return;
         }
 
@@ -287,9 +357,25 @@ public class CaptureService extends Service {
         if (label != null && !label.isEmpty()) lastLabel = label;
         String safeLabel = TextNormalizer.slug(lastLabel);
         String stamp = new SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(new Date());
-        File dir = new File(getExternalFilesDir(Environment.DIRECTORY_MUSIC), "ClassNoteBot");
+        File dir = recordingDir();
         if (!dir.exists()) dir.mkdirs();
         File out = new File(dir, safeLabel + "_" + stamp + ".m4a");
+
+        long free = 0;
+        try {
+            free = dir.getUsableSpace();
+        } catch (Throwable ignored) {
+        }
+        if (free > 0 && free < lowSpaceStopBytes) {
+            releaseWakeLock();
+            if (log != null) log.log("recorder", "refusing to start, free space " + (free / 1048576) + "MB");
+            push("\u0641\u0636\u0627\u06cc \u062e\u0627\u0644\u06cc \u06a9\u0627\u0641\u06cc \u0646\u06cc\u0633\u062a (" + (free / 1048576)
+                    + " MB) \u2014 \u0636\u0628\u0637 \u0634\u0631\u0648\u0639 \u0646\u0634\u062f");
+            return;
+        }
+        if (free > 0 && free < lowSpaceWarnBytes && log != null) {
+            log.log("recorder", "low free space at start: " + (free / 1048576) + "MB");
+        }
 
         int sampleRate = cfg.integer("recording.sampleRate", 48000);
         int channels = cfg.integer("recording.channels", 1);
@@ -311,6 +397,10 @@ public class CaptureService extends Service {
         firstLoudMs = 0;
         autoStopping = false;
         discardOnFinish = false;
+        finishing = false;
+        activeFile = out;
+
+        markSessionOpen(out);
 
         recorder = new AacRecorder(projection, out, sampleRate, channels, bitrate, ownUid,
                 new AacRecorder.Listener() {
@@ -331,11 +421,11 @@ public class CaptureService extends Service {
 
                         if (firstLoudMs == 0) {
                             push(String.format(Locale.US,
-                                    "در انتظار صدا %02d:%02d | RMS %.0f | %d KB",
+                                    "\u062f\u0631 \u0627\u0646\u062a\u0638\u0627\u0631 \u0635\u062f\u0627 %02d:%02d | RMS %.0f | %d KB",
                                     sec / 60, sec % 60, rms, bytes / 1024));
                         } else {
                             push(String.format(Locale.US,
-                                    "ضبط %02d:%02d | RMS %.0f | سکوت %ds | %d KB",
+                                    "\u0636\u0628\u0637 %02d:%02d | RMS %.0f | \u0633\u06a9\u0648\u062a %ds | %d KB",
                                     sec / 60, sec % 60, rms, silentMs / 1000, bytes / 1024));
                         }
 
@@ -343,14 +433,14 @@ public class CaptureService extends Service {
 
                         String why = null;
                         if (endAtMs > 0 && now > endAtMs + tolMs) {
-                            why = "پایان زمان کلاس";
+                            why = "\u067e\u0627\u06cc\u0627\u0646 \u0632\u0645\u0627\u0646 \u06a9\u0644\u0627\u0633";
                         } else if (elapsedMs >= hardMs) {
-                            why = "سقف مدت ضبط";
+                            why = "\u0633\u0642\u0641 \u0645\u062f\u062a \u0636\u0628\u0637";
                         } else if (firstLoudMs == 0 && elapsedMs >= waitHostMs) {
-                            why = "هیچ صدایی شنیده نشد";
+                            why = "\u0647\u06cc\u0686 \u0635\u062f\u0627\u06cc\u06cc \u0634\u0646\u06cc\u062f\u0647 \u0646\u0634\u062f";
                         } else if (firstLoudMs > 0
                                 && elapsedMs >= silAfterMs && silentMs >= silStopMs) {
-                            why = "سکوت طولانی";
+                            why = "\u0633\u06a9\u0648\u062a \u0637\u0648\u0644\u0627\u0646\u06cc";
                         }
 
                         if (why != null) {
@@ -358,7 +448,7 @@ public class CaptureService extends Service {
                             final String reason = why;
                             if (log != null) log.log("autostop", "stopping because " + reason);
                             main.post(() -> {
-                                push("توقف خودکار: " + reason);
+                                push("\u062a\u0648\u0642\u0641 \u062e\u0648\u062f\u06a9\u0627\u0631: " + reason);
                                 stopRecording();
                             });
                         }
@@ -367,12 +457,19 @@ public class CaptureService extends Service {
                     @Override
                     public void onError(String stage, Throwable t) {
                         if (log != null) log.log("recorder/" + stage, "recording error", t);
-                        push("خطای ضبط: " + (t == null ? stage : t.getMessage()));
+                        push("\u062e\u0637\u0627\u06cc \u0636\u0628\u0637: " + (t == null ? stage : t.getMessage()));
                     }
 
                     @Override
                     public void onFinished(File file, long durationMs) {
+                        // From here on the pipeline is free again.
+                        recorder = null;
+                        activeFile = null;
+                        finishing = false;
+                        stopWatchdog();
+                        markSessionClosed();
                         releaseWakeLock();
+
                         long kb = file != null && file.exists() ? file.length() / 1024 : 0;
                         boolean askedToDrop = discardOnFinish;
                         boolean neverHeardAudio = firstLoudMs == 0;
@@ -385,36 +482,49 @@ public class CaptureService extends Service {
                                 + " dropRequested=" + askedToDrop);
 
                         if (file == null) {
-                            push("ضبط تمام شد ولی فایل ساخته نشد");
+                            push("\u0636\u0628\u0637 \u062a\u0645\u0627\u0645 \u0634\u062f \u0648\u0644\u06cc \u0641\u0627\u06cc\u0644 \u0633\u0627\u062e\u062a\u0647 \u0646\u0634\u062f");
                         } else if (askedToDrop || (neverHeardAudio && discardIfNoAudio)) {
                             boolean deleted = file.delete();
                             if (log != null) log.log("recorder", "dropped file, deleted=" + deleted);
                             push(askedToDrop
-                                    ? "ضبط حذف شد (" + kb + " KB نگه داشته نشد)"
-                                    : "هیچ صدایی شنیده نشد — فایل خالی نگه داشته نشد");
+                                    ? "\u0636\u0628\u0637 \u062d\u0630\u0641 \u0634\u062f (" + kb + " KB \u0646\u06af\u0647 \u062f\u0627\u0634\u062a\u0647 \u0646\u0634\u062f)"
+                                    : "\u0647\u06cc\u0686 \u0635\u062f\u0627\u06cc\u06cc \u0634\u0646\u06cc\u062f\u0647 \u0646\u0634\u062f \u2014 \u0641\u0627\u06cc\u0644 \u062e\u0627\u0644\u06cc \u0646\u06af\u0647 \u062f\u0627\u0634\u062a\u0647 \u0646\u0634\u062f");
                         } else {
                             Uri published = publishToMusic(file);
                             if (published != null) {
                                 boolean removed = file.delete();
                                 if (log != null) log.log("recorder", "published and removed local copy=" + removed);
-                                push("ذخیره شد: " + file.getName() + "  (" + kb + " KB)"
-                                        + "  ← " + cfg.str("recording.outputFolder",
+                                push("\u0630\u062e\u06cc\u0631\u0647 \u0634\u062f: " + file.getName() + "  (" + kb + " KB)"
+                                        + "  \u2190 " + cfg.str("recording.outputFolder",
                                         "Music/ClassNoteBot"));
                             } else {
                                 if (log != null) log.log("recorder", "publish failed, keeping the local copy");
-                                push("ذخیره شد ولی فقط در پوشهٔ داخلی: "
+                                push("\u0630\u062e\u06cc\u0631\u0647 \u0634\u062f \u0648\u0644\u06cc \u0641\u0642\u0637 \u062f\u0631 \u067e\u0648\u0634\u0647\u0654 \u062f\u0627\u062e\u0644\u06cc: "
                                         + file.getName() + "  (" + kb + " KB)");
                             }
                         }
 
                         if (restartAfterFinish) {
                             restartAfterFinish = false;
-                            main.post(() -> {
+                            final String nextLabel = pendingLabel != null ? pendingLabel : lastLabel;
+                            final long nextEnd = pendingEndMs > 0 ? pendingEndMs : endAtMs;
+                            pendingLabel = null;
+                            pendingEndMs = 0;
+                            main.postDelayed(() -> {
                                 try {
-                                    startRecording(lastLabel, endAtMs);
+                                    startRecording(nextLabel, nextEnd);
                                 } catch (Throwable t) {
                                     if (log != null) log.log("recorder", "restart failed", t);
-                                    push("شروع مجدد ضبط ناموفق بود: " + t.getMessage());
+                                    push("\u0634\u0631\u0648\u0639 \u0645\u062c\u062f\u062f \u0636\u0628\u0637 \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062f: " + t.getMessage());
+                                }
+                            }, ROLL_GAP_MS);
+                        } else {
+                            // Any schedule change that arrived during the class
+                            // is applied now, not in the middle of a recording.
+                            main.post(() -> {
+                                try {
+                                    Scheduler.flushPending(CaptureService.this);
+                                } catch (Throwable ignored) {
                                 }
                             });
                         }
@@ -422,25 +532,206 @@ public class CaptureService extends Service {
                 });
 
         recorder.start();
+        startWatchdog();
         if (log != null) log.log("recorder", "started " + out.getName()
                 + " rate=" + sampleRate + " ch=" + channels + " br=" + bitrate
                 + " ownUidOnly=" + ownUid + " endAt=" + endAtMs
-                + " waitForHostMs=" + waitHostMs);
-        push("ضبط شروع شد…");
+                + " waitForHostMs=" + waitHostMs
+                + " freeMb=" + (free / 1048576));
+        push("\u0636\u0628\u0637 \u0634\u0631\u0648\u0639 \u0634\u062f\u2026");
     }
 
+    /**
+     * Asks the recorder to finish. Safe to call from anywhere and safe to call
+     * twice: only the first call does anything, so an alarm and the user can
+     * never race each other into a double stop().
+     */
     private void stopRecording() {
+        AacRecorder r = recorder;
+        if (r == null) {
+            finishing = false;
+            stopWatchdog();
+            releaseWakeLock();
+            return;
+        }
+        if (finishing) {
+            if (log != null) log.log("recorder", "stop ignored, the file is already being closed");
+            return;
+        }
+        finishing = true;
+        stopWatchdog();
         try {
-            if (recorder != null) {
-                recorder.stop();
-                recorder = null;
-            }
+            r.stop();
         } catch (Throwable t) {
             if (log != null) log.log("recorder", "stop failed", t);
             recorder = null;
+            activeFile = null;
+            finishing = false;
+            markSessionClosed();
+            releaseWakeLock();
+            return;
         }
-        releaseWakeLock();
+        // If the worker thread ever hangs, do not leave the app locked forever.
+        main.postDelayed(() -> {
+            if (finishing) {
+                if (log != null) log.log("recorder", "finish timed out, releasing the pipeline");
+                recorder = null;
+                activeFile = null;
+                finishing = false;
+                markSessionClosed();
+                releaseWakeLock();
+            }
+        }, FINISH_TIMEOUT_MS);
     }
+
+    // ---------------- watchdog ----------------
+
+    private final Runnable watchdogTask = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (!isRecording() || finishing) return;
+
+                File f = activeFile;
+                long size = (f != null && f.exists()) ? f.length() : -1;
+
+                long free = 0;
+                try {
+                    free = recordingDir().getUsableSpace();
+                } catch (Throwable ignored) {
+                }
+                if (free > 0 && free < lowSpaceStopBytes) {
+                    if (log != null) log.log("watchdog", "low space " + (free / 1048576) + "MB, closing safely");
+                    push("\u0641\u0636\u0627\u06cc \u0630\u062e\u06cc\u0631\u0647\u200c\u0633\u0627\u0632\u06cc \u06a9\u0645 \u0634\u062f \u2014 \u0641\u0627\u06cc\u0644 \u0628\u0627 \u0627\u06cc\u0645\u0646\u06cc \u0628\u0633\u062a\u0647 \u0634\u062f");
+                    stopRecording();
+                    return;
+                }
+
+                if (size >= 0 && size == lastSizeSeen) {
+                    stalledChecks++;
+                    if (log != null) log.log("watchdog",
+                            "file is not growing (" + stalledChecks + "/" + watchdogStallLimit + ")");
+                    if (stalledChecks >= watchdogStallLimit) {
+                        push("\u0636\u0628\u0637 \u067e\u0627\u0633\u062e \u0646\u0645\u06cc\u200c\u062f\u0647\u062f \u2014 \u0641\u0627\u06cc\u0644 \u0628\u0627 \u0627\u06cc\u0645\u0646\u06cc \u0628\u0633\u062a\u0647 \u0634\u062f");
+                        stopRecording();
+                        return;
+                    }
+                } else {
+                    stalledChecks = 0;
+                    lastSizeSeen = size;
+                }
+
+                main.postDelayed(this, watchdogMs);
+            } catch (Throwable t) {
+                if (log != null) log.log("watchdog", "check failed", t);
+            }
+        }
+    };
+
+    private void startWatchdog() {
+        lastSizeSeen = -1;
+        stalledChecks = 0;
+        main.removeCallbacks(watchdogTask);
+        main.postDelayed(watchdogTask, watchdogMs);
+    }
+
+    private void stopWatchdog() {
+        main.removeCallbacks(watchdogTask);
+    }
+
+    // ---------------- crash recovery ----------------
+
+    private File recordingDir() {
+        return new File(getExternalFilesDir(Environment.DIRECTORY_MUSIC), "ClassNoteBot");
+    }
+
+    private File stateFile() {
+        return new File(getExternalFilesDir(null), "recording-state.txt");
+    }
+
+    private void markSessionOpen(File out) {
+        try {
+            FileOutputStream fos = new FileOutputStream(stateFile());
+            fos.write(out.getAbsolutePath().getBytes("UTF-8"));
+            fos.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void markSessionClosed() {
+        try {
+            File f = stateFile();
+            if (f.exists()) f.delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * If the previous run died mid-recording, the state file is still there.
+     * The half written .m4a has no moov atom and will not play, so it is kept
+     * under a clearly marked name instead of silently sitting in the archive.
+     */
+    private void recoverAfterCrash() {
+        try {
+            File state = stateFile();
+            if (!state.exists()) return;
+
+            String path = readText(state).trim();
+            state.delete();
+            if (log != null) log.log("recovery", "previous session did not close cleanly: " + path);
+
+            if (path.isEmpty()) return;
+            File f = new File(path);
+            if (!f.exists()) return;
+
+            if (f.length() < 8192) {
+                boolean deleted = f.delete();
+                if (log != null) log.log("recovery", "empty leftover removed=" + deleted);
+                return;
+            }
+            String name = f.getName();
+            if (name.endsWith(".m4a")) name = name.substring(0, name.length() - 4);
+            File broken = new File(f.getParentFile(), name + "_\u0646\u0627\u0642\u0635.m4a");
+            boolean renamed = f.renameTo(broken);
+            if (log != null) log.log("recovery", "leftover marked as incomplete=" + renamed);
+            push("\u0636\u0628\u0637 \u0642\u0628\u0644\u06cc \u0646\u0627\u062a\u0645\u0627\u0645 \u0645\u0627\u0646\u062f \u2014 \u0641\u0627\u06cc\u0644 \u0646\u0627\u0642\u0635 \u0639\u0644\u0627\u0645\u062a\u200c\u06af\u0630\u0627\u0631\u06cc \u0634\u062f");
+        } catch (Throwable t) {
+            if (log != null) log.log("recovery", "could not recover the previous session", t);
+        }
+    }
+
+    /** Removes zero byte files that a previous kill left in the archive. */
+    private void cleanupBrokenFiles() {
+        try {
+            File dir = recordingDir();
+            File[] files = dir.listFiles();
+            if (files == null) return;
+            int removed = 0;
+            for (File f : files) {
+                if (f.isFile() && f.getName().endsWith(".m4a") && f.length() == 0) {
+                    if (f.delete()) removed++;
+                }
+            }
+            if (removed > 0 && log != null) log.log("recovery", "removed " + removed + " empty files");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private String readText(File f) {
+        try {
+            FileInputStream in = new FileInputStream(f);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            in.close();
+            return new String(bos.toByteArray(), "UTF-8");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    // ---------------- misc ----------------
 
     private Uri publishToMusic(File file) {
         if (file == null || !file.exists() || file.length() == 0) return null;
@@ -526,7 +817,7 @@ public class CaptureService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         return new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("ربات جزوه‌نویس")
+                .setContentTitle("\u0631\u0628\u0627\u062a \u062c\u0632\u0648\u0647\u200c\u0646\u0648\u06cc\u0633")
                 .setContentText(text == null ? "" : text)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setOngoing(true)
@@ -536,6 +827,10 @@ public class CaptureService extends Service {
 
     @Override
     public void onDestroy() {
+        try {
+            stopWatchdog();
+        } catch (Throwable ignored) {
+        }
         try {
             stopRecording();
         } catch (Throwable ignored) {
