@@ -26,26 +26,14 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * Holds the MediaProjection session for the whole app lifetime and owns the
- * recorder.
+ * Holds the MediaProjection session and owns the recorder.
  *
- * A recording ends by itself when the class end time passes, when the audio has
- * been silent long enough, or when the hard limit is hit. Nobody has to press
- * anything.
- *
- * A professor can be very late. Silence based stopping is therefore disabled
- * until the first real sound is heard, so an empty waiting room never ends the
- * recording early. If no sound ever arrives within waitForHostMinutes the
- * recording stops and the useless file is deleted instead of being published.
- *
- * Because recording always starts on its own, the decision to keep it is made
- * afterwards:
- *   ACTION_STOP          stop and keep the file
- *   ACTION_STOP_DISCARD  stop and throw the file away (I attended after all)
- *   ACTION_RESTART       throw away what exists and record from this moment on
- *   ACTION_ROLL          keep what exists and immediately open a new file,
- *                        used when one class ends and the next one begins in
- *                        the very same room
+ * IMPORTANT for BlueStacks stability:
+ * After a hard crash during capture, Android used to restart this service with
+ * START_STICKY and a null intent. That recreated a broken capture session and
+ * could kill the whole process the moment the user opened the app again.
+ * Now a null/unknown restart only posts a quiet notification and stops; it does
+ * not try to rebuild MediaProjection or the recorder by itself.
  */
 public class CaptureService extends Service {
 
@@ -112,18 +100,50 @@ public class CaptureService extends Service {
     public void onCreate() {
         super.onCreate();
         instance = this;
-        cfg = AppConfig.load(this);
-        log = ErrorLog.get(this);
-        createChannel();
+        try {
+            cfg = AppConfig.load(this);
+            log = ErrorLog.get(this);
+            createChannel();
+            log.log("service", "onCreate");
+        } catch (Throwable t) {
+            LogFallback(t);
+        }
+    }
+
+    private void LogFallback(Throwable t) {
+        try {
+            if (log != null) log.log("service", "onCreate failed", t);
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent == null ? ACTION_INIT : String.valueOf(intent.getAction());
+        try {
+            startForeground(NOTIF_ID, buildNotification(statusLine));
+        } catch (Throwable t) {
+            // Without a notification the process may be killed, but crashing
+            // here is worse: it restarts the sticky death loop on BlueStacks.
+            try {
+                if (log != null) log.log("service", "startForeground failed", t);
+            } catch (Throwable ignored) {
+            }
+            stopSelf();
+            return START_NOT_STICKY;
+        }
 
-        // A foreground notification must exist before MediaProjection is used.
-        startForeground(NOTIF_ID, buildNotification(statusLine));
+        // System restart after a kill: do NOT rebuild capture. Ask the user to
+        // open the app and grant projection again.
+        if (intent == null) {
+            try {
+                if (log != null) log.log("service", "restarted with null intent, staying idle");
+            } catch (Throwable ignored) {
+            }
+            push("سرویس بعد از قطع شدن بالا آمد — برنامه را باز کنید و فعال‌سازی ضبط را بزنید");
+            return START_NOT_STICKY;
+        }
 
+        String action = String.valueOf(intent.getAction());
         try {
             if (ACTION_INIT.equals(action)) {
                 int code = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
@@ -137,7 +157,7 @@ public class CaptureService extends Service {
             } else if (ACTION_STOP_DISCARD.equals(action)) {
                 if (isRecording()) {
                     discardOnFinish = true;
-                    log.log("recorder", "user asked to discard the current recording");
+                    if (log != null) log.log("recorder", "user asked to discard the current recording");
                     stopRecording();
                 } else {
                     push("ضبطی در جریان نیست");
@@ -148,21 +168,24 @@ public class CaptureService extends Service {
             } else if (ACTION_ROLL.equals(action)) {
                 rollOver(intent.getStringExtra(EXTRA_LABEL),
                         intent.getLongExtra(EXTRA_END_MILLIS, 0L), false);
+            } else {
+                // Unknown / sticky leftover action.
+                if (log != null) log.log("service", "ignored action=" + action);
+                return START_NOT_STICKY;
             }
         } catch (Throwable t) {
-            log.log("service", "onStartCommand failed: " + action, t);
+            try {
+                if (log != null) log.log("service", "onStartCommand failed: " + action, t);
+            } catch (Throwable ignored) {
+            }
             push("خطا: " + t.getMessage());
+            return START_NOT_STICKY;
         }
-        return START_STICKY;
+
+        // Keep sticky only while we actually hold a live projection/recording.
+        return (projection != null || isRecording()) ? START_STICKY : START_NOT_STICKY;
     }
 
-    /**
-     * Closes the current file and immediately opens a new one.
-     *
-     * @param drop true drops the old part (I only want the class from here on),
-     *             false keeps it (one class ended and the next just began in the
-     *             same room, so each class still gets its own file).
-     */
     private void rollOver(String label, long endMillis, boolean drop) throws Exception {
         if (label != null && !label.isEmpty()) lastLabel = label;
         if (endMillis > 0) endAtMs = endMillis;
@@ -170,7 +193,7 @@ public class CaptureService extends Service {
         if (isRecording()) {
             discardOnFinish = drop;
             restartAfterFinish = true;
-            log.log("recorder", "rolling over, dropOld=" + drop + " newLabel=" + lastLabel);
+            if (log != null) log.log("recorder", "rolling over, dropOld=" + drop + " newLabel=" + lastLabel);
             push(drop
                     ? "بخش قبلی حذف شد — ضبط تازه از این لحظه"
                     : "جلسهٔ قبلی ذخیره شد — ضبط جلسهٔ بعدی شروع شد");
@@ -180,30 +203,14 @@ public class CaptureService extends Service {
         }
     }
 
-    /**
-     * Takes a fresh screen capture consent into use.
-     *
-     * Android allows exactly one projection per app, so asking a second time
-     * silently revokes the first one. A stray tap on the grant button used to be
-     * fatal because of that: the old session's callback arrived after the new
-     * session had already been stored, cleared the field and stopped the
-     * recorder, and every later grant died the same way. Two rules prevent it:
-     * a repeated consent during a recording is refused outright, and a callback
-     * only acts when it still belongs to the current projection.
-     */
     private void initProjection(int resultCode, Intent data) {
         if (projection != null && isRecording()) {
-            // Almost always a mis-tap. Taking the new token would kill the very
-            // recording that is running, which is the opposite of what anyone
-            // pressing that button wants.
-            log.log("projection", "consent granted again while recording, keeping the live session");
+            if (log != null) log.log("projection", "consent granted again while recording, keeping the live session");
             push("ضبط در جریان است — اجازهٔ قبلی همچنان معتبر است");
             return;
         }
 
         if (projection != null) {
-            // Replacing an idle session: silence the old callback before it can
-            // fire against the new projection.
             try {
                 if (projectionCallback != null) projection.unregisterCallback(projectionCallback);
             } catch (Throwable ignored) {
@@ -214,39 +221,54 @@ public class CaptureService extends Service {
             }
             projection = null;
             projectionCallback = null;
-            log.log("projection", "previous projection released before the new one");
+            if (log != null) log.log("projection", "previous projection released before the new one");
+        }
+
+        if (data == null) {
+            push("اجازهٔ ضبط گرفته نشد");
+            if (log != null) log.log("projection", "result data was null");
+            return;
         }
 
         MediaProjectionManager mgr =
                 (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-        final MediaProjection p = mgr.getMediaProjection(resultCode, data);
+        final MediaProjection p;
+        try {
+            p = mgr.getMediaProjection(resultCode, data);
+        } catch (Throwable t) {
+            push("اجازهٔ ضبط گرفته نشد");
+            if (log != null) log.log("projection", "getMediaProjection threw", t);
+            return;
+        }
         if (p == null) {
             push("اجازهٔ ضبط گرفته نشد");
-            log.log("projection", "getMediaProjection returned null");
+            if (log != null) log.log("projection", "getMediaProjection returned null");
             return;
         }
 
         projection = p;
 
-        // Required on Android 14+, harmless before that.
         projectionCallback = new MediaProjection.Callback() {
             @Override
             public void onStop() {
                 if (projection != p) {
-                    // Belongs to a session that has already been replaced.
-                    log.log("projection", "an old projection reported its stop, ignored");
+                    if (log != null) log.log("projection", "an old projection reported its stop, ignored");
                     return;
                 }
-                log.log("projection", "MediaProjection stopped by system");
+                if (log != null) log.log("projection", "MediaProjection stopped by system");
                 projection = null;
                 projectionCallback = null;
                 stopRecording();
                 push("برای ادامهٔ ضبط خودکار، اجازهٔ ضبط صدا را دوباره تأیید کنید.");
             }
         };
-        p.registerCallback(projectionCallback, main);
+        try {
+            p.registerCallback(projectionCallback, main);
+        } catch (Throwable t) {
+            if (log != null) log.log("projection", "registerCallback failed", t);
+        }
 
-        log.log("projection", "MediaProjection acquired");
+        if (log != null) log.log("projection", "MediaProjection acquired");
         push("اجازهٔ ضبط فعال است — آمادهٔ ضبط");
     }
 
@@ -298,7 +320,7 @@ public class CaptureService extends Service {
                         if (rms > silenceThreshold) {
                             if (firstLoudMs == 0) {
                                 firstLoudMs = now;
-                                log.log("autostop", "first real audio after "
+                                if (log != null) log.log("autostop", "first real audio after "
                                         + (elapsedMs / 1000) + "s");
                             }
                             lastLoudMs = now;
@@ -308,9 +330,6 @@ public class CaptureService extends Service {
                         long silentMs = now - lastLoudMs;
 
                         if (firstLoudMs == 0) {
-                            // Says nothing about a professor on purpose: the very
-                            // same line is shown while an archived session is
-                            // being recorded, where nobody is being waited for.
                             push(String.format(Locale.US,
                                     "در انتظار صدا %02d:%02d | RMS %.0f | %d KB",
                                     sec / 60, sec % 60, rms, bytes / 1024));
@@ -328,7 +347,6 @@ public class CaptureService extends Service {
                         } else if (elapsedMs >= hardMs) {
                             why = "سقف مدت ضبط";
                         } else if (firstLoudMs == 0 && elapsedMs >= waitHostMs) {
-                            // Waited the whole grace window and the room stayed empty.
                             why = "هیچ صدایی شنیده نشد";
                         } else if (firstLoudMs > 0
                                 && elapsedMs >= silAfterMs && silentMs >= silStopMs) {
@@ -338,7 +356,7 @@ public class CaptureService extends Service {
                         if (why != null) {
                             autoStopping = true;
                             final String reason = why;
-                            log.log("autostop", "stopping because " + reason);
+                            if (log != null) log.log("autostop", "stopping because " + reason);
                             main.post(() -> {
                                 push("توقف خودکار: " + reason);
                                 stopRecording();
@@ -348,42 +366,42 @@ public class CaptureService extends Service {
 
                     @Override
                     public void onError(String stage, Throwable t) {
-                        log.log("recorder/" + stage, "recording error", t);
-                        push("خطای ضبط: " + t.getMessage());
+                        if (log != null) log.log("recorder/" + stage, "recording error", t);
+                        push("خطای ضبط: " + (t == null ? stage : t.getMessage()));
                     }
 
                     @Override
                     public void onFinished(File file, long durationMs) {
                         releaseWakeLock();
-                        long kb = file.exists() ? file.length() / 1024 : 0;
+                        long kb = file != null && file.exists() ? file.length() / 1024 : 0;
                         boolean askedToDrop = discardOnFinish;
                         boolean neverHeardAudio = firstLoudMs == 0;
                         discardOnFinish = false;
 
-                        log.log("recorder", "finished " + file.getName()
+                        if (log != null) log.log("recorder", "finished "
+                                + (file == null ? "?" : file.getName())
                                 + " duration=" + durationMs + "ms size=" + kb + "KB"
                                 + " hadAudio=" + (!neverHeardAudio)
                                 + " dropRequested=" + askedToDrop);
 
-                        if (askedToDrop || (neverHeardAudio && discardIfNoAudio)) {
+                        if (file == null) {
+                            push("ضبط تمام شد ولی فایل ساخته نشد");
+                        } else if (askedToDrop || (neverHeardAudio && discardIfNoAudio)) {
                             boolean deleted = file.delete();
-                            log.log("recorder", "dropped file, deleted=" + deleted);
+                            if (log != null) log.log("recorder", "dropped file, deleted=" + deleted);
                             push(askedToDrop
                                     ? "ضبط حذف شد (" + kb + " KB نگه داشته نشد)"
                                     : "هیچ صدایی شنیده نشد — فایل خالی نگه داشته نشد");
                         } else {
                             Uri published = publishToMusic(file);
                             if (published != null) {
-                                // The shared copy is the one that matters, so the
-                                // private copy is removed instead of doubling the
-                                // disk use of every single class.
                                 boolean removed = file.delete();
-                                log.log("recorder", "published and removed local copy=" + removed);
+                                if (log != null) log.log("recorder", "published and removed local copy=" + removed);
                                 push("ذخیره شد: " + file.getName() + "  (" + kb + " KB)"
                                         + "  ← " + cfg.str("recording.outputFolder",
                                         "Music/ClassNoteBot"));
                             } else {
-                                log.log("recorder", "publish failed, keeping the local copy");
+                                if (log != null) log.log("recorder", "publish failed, keeping the local copy");
                                 push("ذخیره شد ولی فقط در پوشهٔ داخلی: "
                                         + file.getName() + "  (" + kb + " KB)");
                             }
@@ -395,7 +413,7 @@ public class CaptureService extends Service {
                                 try {
                                     startRecording(lastLabel, endAtMs);
                                 } catch (Throwable t) {
-                                    log.log("recorder", "restart failed", t);
+                                    if (log != null) log.log("recorder", "restart failed", t);
                                     push("شروع مجدد ضبط ناموفق بود: " + t.getMessage());
                                 }
                             });
@@ -404,7 +422,7 @@ public class CaptureService extends Service {
                 });
 
         recorder.start();
-        log.log("recorder", "started " + out.getName()
+        if (log != null) log.log("recorder", "started " + out.getName()
                 + " rate=" + sampleRate + " ch=" + channels + " br=" + bitrate
                 + " ownUidOnly=" + ownUid + " endAt=" + endAtMs
                 + " waitForHostMs=" + waitHostMs);
@@ -412,16 +430,20 @@ public class CaptureService extends Service {
     }
 
     private void stopRecording() {
-        if (recorder != null) {
-            recorder.stop();
+        try {
+            if (recorder != null) {
+                recorder.stop();
+                recorder = null;
+            }
+        } catch (Throwable t) {
+            if (log != null) log.log("recorder", "stop failed", t);
             recorder = null;
         }
         releaseWakeLock();
     }
 
-    /** Copies the finished file into the shared Music/ClassNoteBot folder. */
     private Uri publishToMusic(File file) {
-        if (!file.exists() || file.length() == 0) return null;
+        if (file == null || !file.exists() || file.length() == 0) return null;
         try {
             String rel = cfg.str("recording.outputFolder", "Music/ClassNoteBot");
             ContentValues cv = new ContentValues();
@@ -447,7 +469,7 @@ public class CaptureService extends Service {
             getContentResolver().update(uri, cv, null, null);
             return uri;
         } catch (Throwable t) {
-            log.log("publish", "could not copy to Music/ClassNoteBot", t);
+            if (log != null) log.log("publish", "could not copy to Music/ClassNoteBot", t);
             return null;
         }
     }
@@ -473,11 +495,19 @@ public class CaptureService extends Service {
     private void push(String text) {
         statusLine = text;
         main.post(() -> {
-            NotificationManager nm =
-                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            nm.notify(NOTIF_ID, buildNotification(text));
+            try {
+                NotificationManager nm =
+                        (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                nm.notify(NOTIF_ID, buildNotification(text));
+            } catch (Throwable ignored) {
+            }
             StatusListener l = statusListener;
-            if (l != null) l.onStatus(text);
+            if (l != null) {
+                try {
+                    l.onStatus(text);
+                } catch (Throwable ignored) {
+                }
+            }
         });
     }
 
@@ -497,7 +527,7 @@ public class CaptureService extends Service {
 
         return new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("ربات جزوه‌نویس")
-                .setContentText(text)
+                .setContentText(text == null ? "" : text)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setOngoing(true)
                 .setContentIntent(pi)
@@ -506,14 +536,20 @@ public class CaptureService extends Service {
 
     @Override
     public void onDestroy() {
-        stopRecording();
+        try {
+            stopRecording();
+        } catch (Throwable ignored) {
+        }
         try {
             if (projection != null && projectionCallback != null) {
                 projection.unregisterCallback(projectionCallback);
             }
         } catch (Throwable ignored) {
         }
-        try { if (projection != null) projection.stop(); } catch (Throwable ignored) {}
+        try {
+            if (projection != null) projection.stop();
+        } catch (Throwable ignored) {
+        }
         projection = null;
         projectionCallback = null;
         instance = null;
