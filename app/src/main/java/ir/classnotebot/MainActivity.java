@@ -69,6 +69,9 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     private static final long BATCH_POLL_MS = 15000;
     private static final long BATCH_FIRST_POLL_MS = 45000;
 
+    /** Length of a manual session when the schedule cannot say anything. */
+    private static final int MANUAL_FALLBACK_MINUTES = 120;
+
     private static final String JS_COURSE_TITLES =
             "(function(){try{var out=[],seen={};"
             + "var as=document.querySelectorAll(\"a[href*='course/view.php']\");"
@@ -158,7 +161,7 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 if (crash != null && !crash.isEmpty()) {
                     setStatus("آخرین کرش ذخیره شد — دکمه گزارش خطا را بزنید");
                 } else {
-                    setStatus("آماده | v2.3-webview-safe | API " + Build.VERSION.SDK_INT
+                    setStatus("آماده | v" + appVersion() + " | API " + Build.VERSION.SDK_INT
                             + " | ضبط: "
                             + (Diagnostics.playbackCaptureSupported() ? "بله" : "خیر")
                             + (Credentials.has(this) ? " | رمز" : ""));
@@ -175,6 +178,16 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 Toast.makeText(this, "خطا در باز شدن: " + t.getMessage(), Toast.LENGTH_LONG).show();
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    /** Real version name from the manifest, so the UI can never drift. */
+    private String appVersion() {
+        try {
+            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            return v == null ? "?" : v;
+        } catch (Throwable t) {
+            return "?";
         }
     }
 
@@ -783,6 +796,10 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
                 startActivityForResult(new Intent(this, ScheduleEditorActivity.class), REQ_EDIT));
 
         btnAutoNow.setOnClickListener(v -> startAuto(false));
+        btnAutoNow.setOnLongClickListener(v -> {
+            pickClassDialog();
+            return true;
+        });
         btnAutoArchive.setOnClickListener(v -> archiveDialog());
 
         btnCancelAuto.setOnClickListener(v -> {
@@ -873,25 +890,82 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
         });
     }
 
+    /**
+     * Opens the class that the calendar points at.
+     *
+     * Until v2.4 this fell back to the first course in config.json whenever no
+     * class was running, so it always opened the same one. The target is now
+     * the running class, otherwise the nearest class still ahead.
+     */
     private void startAuto(boolean archiveMode) {
         if (runner == null || web == null) {
             setStatus("WebView آماده نیست — Android System WebView را فعال کن");
             return;
         }
-        Object[] slot = Scheduler.currentSlot(cfg);
-        boolean scheduled = slot != null;
-        if (slot == null) slot = Scheduler.firstCourse(cfg, 120);
+
+        Object[] slot = Scheduler.pickTarget(cfg, MANUAL_FALLBACK_MINUTES);
         if (slot == null) {
-            setStatus("هیچ درسی تعریف نشده");
+            setStatus("هیچ درسی تعریف نشده — دکمهٔ ویرایش درس‌ها را بزنید");
             return;
         }
-        if (!scheduled) setStatus("الآن کلاسی در برنامه نیست — اولین درس امتحان می‌شود");
+
+        String id = (String) slot[0];
+        String title = (String) slot[1];
+        long end = (Long) slot[2];
+        String kind = String.valueOf(slot[3]);
+        String when = String.valueOf(slot[4]);
+
+        if (Scheduler.KIND_NOW.equals(kind)) {
+            setStatus("کلاس در جریان: " + title);
+        } else if (Scheduler.KIND_NEXT.equals(kind)) {
+            setStatus("الآن کلاسی نیست — کلاس بعدی: " + title + " (" + when + ")");
+        } else {
+            setStatus("برنامهٔ هفتگی خوانده نشد — " + title + " امتحان می‌شود");
+        }
+        log.log("auto", "manual run target=" + id + " kind=" + kind);
+
         stopBatch(false);
         loginTries = 0;
-        currentCourseId = (String) slot[0];
+        currentCourseId = id == null ? "" : id;
         runner.cancel();
         runner = new AutoRunner(web, cfg, log, this);
-        runner.start((String) slot[0], (String) slot[1], (Long) slot[2], archiveMode);
+        runner.start(id, title, end, archiveMode);
+    }
+
+    /** Long press on the run button: open a class by hand, ignoring the clock. */
+    private void pickClassDialog() {
+        if (runner == null || web == null) {
+            setStatus("WebView آماده نیست — Android System WebView را فعال کن");
+            return;
+        }
+        final JSONArray courses = cfg.array("courses");
+        if (courses.length() == 0) {
+            setStatus("هیچ درسی تعریف نشده — دکمهٔ ویرایش درس‌ها را بزنید");
+            return;
+        }
+        final String[] ids = new String[courses.length()];
+        final String[] titles = new String[courses.length()];
+        for (int i = 0; i < courses.length(); i++) {
+            JSONObject c = courses.optJSONObject(i);
+            ids[i] = c == null ? "" : c.optString("id");
+            titles[i] = c == null ? "?" : c.optString("title");
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("کدام کلاس باز شود؟")
+                .setItems(titles, (d, which) -> {
+                    stopBatch(false);
+                    loginTries = 0;
+                    currentCourseId = ids[which];
+                    log.log("auto", "manual run forced course=" + ids[which]);
+                    setStatus("باز کردن دستی: " + titles[which]);
+                    runner.cancel();
+                    runner = new AutoRunner(web, cfg, log, this);
+                    runner.start(ids[which], titles[which],
+                            System.currentTimeMillis()
+                                    + MANUAL_FALLBACK_MINUTES * 60000L, false);
+                })
+                .setNegativeButton("بی‌خیال", null)
+                .show();
     }
 
     private void scrapeCourseTitles() {
@@ -1028,10 +1102,22 @@ public class MainActivity extends Activity implements AutoRunner.Callback {
     private void showDiagnostics() {
         String crash = readCrashFile();
         String wv = Diagnostics.webViewVersion(this);
-        String extra = "\n\nنسخه: 2.3-webview-safe"
+        Object[] target = Scheduler.pickTarget(cfg, MANUAL_FALLBACK_MINUTES);
+        String nextLine = "—";
+        if (target != null) {
+            String kind = String.valueOf(target[3]);
+            nextLine = target[1]
+                    + (Scheduler.KIND_NOW.equals(kind)
+                        ? " (در جریان)"
+                        : (Scheduler.KIND_NEXT.equals(kind)
+                            ? (" (" + target[4] + ")")
+                            : " (خارج از برنامه)"));
+        }
+        String extra = "\n\nنسخه: " + appVersion()
                 + "\nWebView package: " + wv
                 + "\nWebView ready: " + (web != null ? "بله" : "خیر")
                 + (webViewError == null ? "" : ("\nWebView error:\n" + webViewError))
+                + "\nهدف اجرای خودکار: " + nextLine
                 + "\nفایل تنظیمات:\n" + cfg.externalFile
                 + "\nسرویس: " + (CaptureService.hasProjection() ? "اجازه فعال" : "بدون اجازه")
                 + "\nضبط: " + (CaptureService.isRecording() ? "بله" : "خیر")
