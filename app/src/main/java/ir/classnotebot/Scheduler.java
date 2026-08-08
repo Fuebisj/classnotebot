@@ -33,12 +33,25 @@ import java.util.TimeZone;
  * class times mid-class used to re-register alarms that fired into the live
  * capture session and killed it. Such a request is now remembered and applied
  * as soon as the file has been closed.
+ *
+ * v2.4.1: the manual run button used to fall back to the first course in the
+ * config file, so it always opened the same class no matter what time it was.
+ * Target selection now walks the calendar: the class in progress wins, and
+ * otherwise the nearest class that has not started yet is used. A slot that is
+ * already over is never chosen.
  */
 public class Scheduler {
 
     public static final String EXTRA_COURSE_ID = "courseId";
     public static final String EXTRA_COURSE_TITLE = "courseTitle";
     public static final String EXTRA_END_MILLIS = "endMillis";
+
+    /** Returned by pickTarget: a class is running right now. */
+    public static final String KIND_NOW = "now";
+    /** Returned by pickTarget: nothing runs now, this one is next. */
+    public static final String KIND_NEXT = "next";
+    /** Returned by pickTarget: no usable slot at all, first course used. */
+    public static final String KIND_FALLBACK = "fallback";
 
     /** Fire the alarm this many minutes before the official start time. */
     private static final int LEAD_MINUTES = 2;
@@ -193,7 +206,91 @@ public class Scheduler {
         return null;
     }
 
-    /** First course in config, used when nothing is scheduled right now. */
+    /**
+     * The nearest class that has not started yet, searched across every course
+     * and every slot. Returns {id, title, startMillis, endMillis, whenLabel}
+     * or null when the config has no usable slot.
+     *
+     * Slots earlier today that are already finished roll over to next week
+     * inside nextOccurrence, so a finished class can never win.
+     */
+    public static Object[] nextSlot(AppConfig cfg) {
+        TimeZone tz = TimeZone.getTimeZone(cfg.str("timezone", "Asia/Tehran"));
+        JSONArray courses = cfg.array("courses");
+
+        Object[] best = null;
+        long bestStart = Long.MAX_VALUE;
+
+        for (int i = 0; i < courses.length(); i++) {
+            JSONObject c = courses.optJSONObject(i);
+            if (c == null) continue;
+            JSONArray slots = c.optJSONArray("schedule");
+            if (slots == null) continue;
+
+            for (int j = 0; j < slots.length(); j++) {
+                JSONObject s = slots.optJSONObject(j);
+                if (s == null) continue;
+
+                int dow = dayOfWeek(s.optString("day"));
+                if (dow < 0) continue;
+
+                int a = minutesOf(s.optString("start"));
+                int b = minutesOf(s.optString("end"));
+                if (b <= a) continue;
+
+                long start = nextOccurrence(tz, dow, a);
+                if (start >= bestStart) continue;
+
+                bestStart = start;
+                best = new Object[]{
+                        c.optString("id"),
+                        c.optString("title"),
+                        start,
+                        start + (b - a) * 60000L,
+                        whenLabel(tz, start)};
+            }
+        }
+        return best;
+    }
+
+    /**
+     * What the manual run button should open.
+     *
+     * Order of preference:
+     *   1. the class that is running at this very moment
+     *   2. the nearest class that is still ahead
+     *   3. the first course in the file, only when the schedule is unusable
+     *
+     * Returns {id, title, endMillis, kind, whenLabel}. The end time for a class
+     * that has not started yet is measured from now, because the user is
+     * starting it by hand, so the recording lasts as long as that class does.
+     */
+    public static Object[] pickTarget(AppConfig cfg, int fallbackMinutes) {
+        Object[] cur = currentSlot(cfg);
+        if (cur != null) {
+            return new Object[]{cur[0], cur[1], cur[2], KIND_NOW, ""};
+        }
+
+        Object[] next = nextSlot(cfg);
+        if (next != null) {
+            long start = (Long) next[2];
+            long end = (Long) next[3];
+            long durationMs = end - start;
+            if (durationMs <= 0) durationMs = fallbackMinutes * 60000L;
+            return new Object[]{next[0], next[1],
+                    System.currentTimeMillis() + durationMs, KIND_NEXT, next[4]};
+        }
+
+        Object[] first = firstCourse(cfg, fallbackMinutes);
+        if (first == null) return null;
+        return new Object[]{first[0], first[1], first[2], KIND_FALLBACK, ""};
+    }
+
+    /**
+     * First course in config. Kept only as the last resort of pickTarget and
+     * for older call sites; it ignores the calendar completely, so never use
+     * it to decide which class to open.
+     */
     public static Object[] firstCourse(AppConfig cfg, int defaultMinutes) {
         JSONArray courses = cfg.array("courses");
         JSONObject c = courses.optJSONObject(0);
@@ -230,6 +327,25 @@ public class Scheduler {
             guard++;
         }
         return cal.getTimeInMillis();
+    }
+
+    /** Persian weekday plus HH:mm, used in the status line. */
+    private static String whenLabel(TimeZone tz, long ms) {
+        Calendar cal = Calendar.getInstance(tz);
+        cal.setTimeInMillis(ms);
+
+        String day;
+        switch (cal.get(Calendar.DAY_OF_WEEK)) {
+            case Calendar.SATURDAY:  day = "\u0634\u0646\u0628\u0647"; break;
+            case Calendar.SUNDAY:    day = "\u06cc\u06a9\u0634\u0646\u0628\u0647"; break;
+            case Calendar.MONDAY:    day = "\u062f\u0648\u0634\u0646\u0628\u0647"; break;
+            case Calendar.TUESDAY:   day = "\u0633\u0647\u200c\u0634\u0646\u0628\u0647"; break;
+            case Calendar.WEDNESDAY: day = "\u0686\u0647\u0627\u0631\u0634\u0646\u0628\u0647"; break;
+            case Calendar.THURSDAY:  day = "\u067e\u0646\u062c\u200c\u0634\u0646\u0628\u0647"; break;
+            default:                 day = "\u062c\u0645\u0639\u0647"; break;
+        }
+        return day + " " + String.format(Locale.US, "%02d:%02d",
+                cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE));
     }
 
     private static int minutesOf(String hhmm) {
